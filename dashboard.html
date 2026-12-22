@@ -514,12 +514,52 @@
                             <span class="card-status status-error">❌ Error</span>
                         </div>
                         <p style="font-size: 13px; color: #f85149; margin-bottom: 12px;">${zai.error || 'Token de sesión expirado'}</p>
-                        <div class="note-box">${zai.hint || 'Vuelve a iniciar sesión en z.ai y ejecuta <code>extract_zai_cookies.py</code> para refrescar.'}</div>
+                        <div class="note-box">${zai.hint || 'Vuelve a iniciar sesión en z.ai para refrescar.'}</div>
                     </div>
                 `;
             }
 
-            grid.innerHTML = agHTML + cxHTML + zaiHTML;
+            // ─── 4. CLAUDE CODE ───
+            const cl = data.claude || {};
+            let clHTML = '';
+            const clWindows = cl.data?.windows || [];
+            if (clWindows.length) {
+                const rows = clWindows.map(w => `
+                        <div class="model-row" style="margin-bottom: 20px;">
+                            <div class="model-info">
+                                <span class="model-name">Ventana ${w.label}</span>
+                                <span class="model-pct">${(w.remaining_percent ?? 0).toFixed(0)}%</span>
+                            </div>
+                            ${createProgressBar(w.remaining_percent ?? 0)}
+                            <span class="reset-text">↳ Reset: ${w.resets_in || 'N/A'}</span>
+                        </div>`).join('');
+                clHTML = `
+                    <div class="card">
+                        <div class="card-header">
+                            <span class="card-icon">🟠</span>
+                            <span class="card-title">Claude Code</span>
+                            <span class="card-status status-ok">✅ ${(cl.data.plan || '?').toUpperCase()}</span>
+                        </div>
+                        <div class="info-label">Cuota restante del plan</div>
+                        <div>${rows}</div>
+                        <div class="note-box" style="margin-top: auto;">
+                            ${cl.error ? `⚠️ ${cl.error}<br>` : ''}Fuente: ${cl.source || 'Claude Code OAuth'}.
+                        </div>
+                    </div>`;
+            } else {
+                clHTML = `
+                    <div class="card" style="border-color: #bb8009;">
+                        <div class="card-header">
+                            <span class="card-icon">🟠</span>
+                            <span class="card-title">Claude Code</span>
+                            <span class="card-status status-warning">⚠️ Sin datos</span>
+                        </div>
+                        <p style="font-size: 13px; color: #bb8009; margin-bottom: 12px;">${cl.error || 'Cuota no disponible'}</p>
+                        <div class="note-box">Inicia sesión en Claude Code con tu suscripción (<code>claude</code> → <code>/login</code>).</div>
+                    </div>`;
+            }
+
+            grid.innerHTML = clHTML + agHTML + cxHTML + zaiHTML;
         }
 
         // Carga inicial

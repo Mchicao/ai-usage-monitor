@@ -14,8 +14,6 @@ agy_quota_snapshot.json
 # Runtime files
 *.log
 *.lock
-__pycache__/
-*.py[cod]
 
 # Local test artifacts
 *.png

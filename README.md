@@ -15,36 +15,7 @@ Monitoreo en tiempo real del uso restante de tus planes de IA.
 ```bash
 # 1. Login OAuth de Antigravity (una sola vez)
 agy --print "/usage"
-
-# 2. CodeZeno — widget nativo en taskbar de Windows
-winget install CodeZeno.ClaudeCodeUsageMonitor
 ```
-
-## Uso
-
-### Script Python (terminal)
-
-```bash
-# Salida legible
-python ai_quota_widget.py
-
-# JSON para integración
-python ai_quota_widget.py --json
-
-# Modo watch (actualización cada 5 min)
-python ai_quota_widget.py --watch
-```
-
-### Dashboard web visual
-
-```bash
-python dashboard_server.py
-# Abre automáticamente http://127.0.0.1:8420/
-```
-
-### Widget nativo Windows (CodeZeno)
-
-Se inicia automáticamente con Windows. Muestra barras en la taskbar para Claude Code + Codex + Antigravity.
 
 ## Detalles técnicos
 
@@ -60,15 +31,6 @@ Se inicia automáticamente con Windows. Muestra barras en la taskbar para Claude
 - **Multi-cuenta**: deduplica por `chatgpt_account_id`; ante la misma cuenta prefiere el token vigente (si el cacheado de un tool expira, usa el de otro tool que siga vivo)
 - **Datos**: `used_percent` por ventana (5h/7d). La API cambió de forma: puede exponer solo la semanal como `primary` con `secondary` en null — las ventanas se etiquetan por su duración real (`window_hours`), no por posición
 - **También**: `plan_type` (Plus/Pro) y `credits`
-- **Fallback**: usa `~/.codex/sessions/**/*.jsonl` si la API no está disponible
-
-### Consumo del widget
-
-- Un único proceso `pythonw.exe` en la bandeja.
-- Actualización cada 120 segundos.
-- Las consultas nativas de `agy` y el fallback `antigravity-usage` se ejecutan con la ventana oculta. `agy` se inicia directamente, sin un shell intermedio.
-- El indicador y el tooltip incluyen grupos que solo exponen cuota semanal, como Argon. Cada grupo mantiene su tarjeta y sus ventanas disponibles.
-- El popup abierto se actualiza con cada consulta. Si la consulta nativa de AGY falla, conserva el ultimo resultado nativo como desactualizado; si falla una cuenta GPT, mantiene su tarjeta con el error en vez de ocultarla.
 
 ### Z.AI Coding Plan
 - **Sin endpoint de billing**: Probados 12+ endpoints → todos 404
@@ -91,7 +53,4 @@ hermes cron list  # ver el job
 
 | Archivo | Descripción |
 |---|---|
-| `ai_quota_widget.py` | Script principal — consulta los 3 proveedores |
-| `dashboard_server.py` | Servidor web local con dashboard visual |
 | `dashboard.html` | Dashboard HTML con tarjetas y barras de progreso |
-| `get_antigravity_quota.py` | Script standalone para Antigravity (API directa) |

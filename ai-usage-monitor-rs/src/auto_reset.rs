@@ -6,7 +6,7 @@ use tokio::{io::{AsyncBufReadExt, AsyncWriteExt, BufReader}, process::Command};
 
 use crate::models::{AllQuotasSnapshot, ResetCredit, ResetCredits};
 
-pub static ENABLED: AtomicBool = AtomicBool::new(false);
+pub static ENABLED: AtomicBool = AtomicBool::new(true);
 static LAST_RESULT: AtomicU8 = AtomicU8::new(0);
 const LEAD_SECONDS: i64 = 600;
 
@@ -63,7 +63,7 @@ async fn rpc(
     }).await.map_err(|_| "Codex no respondió dentro de 20 segundos.".to_owned())?
 }
 
-// Solo este proceso Rust canjea: Python continúa como lector de cuotas.
+// Solo este proceso Rust canjea.
 async fn reset_operation(credit_id: Option<&str>) -> Result<Value, String> {
     let mut command = Command::new(codex_binary());
     command.arg("app-server").stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).kill_on_drop(true);
@@ -134,6 +134,7 @@ mod tests {
         let credits = ResetCredits { available_count: Some(4), credits: [0, 601, 600, 1].into_iter().map(|seconds| ResetCredit {
             id: Some(format!("credit_{}", seconds)),
             expires_at: Some(DateTime::<Utc>::from_timestamp(1900000000 + seconds, 0).unwrap().to_rfc3339()),
+            kind: None,
         }).collect() };
         assert_eq!(due_credit(&credits, 1900000000).unwrap().id.as_deref(), Some("credit_1"));
         assert!(due_credit(&credits, 1900000601).is_none());

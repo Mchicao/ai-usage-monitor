@@ -2,9 +2,12 @@
 
 mod antigravity;
 mod auto_reset;
+mod claude;
+mod cliproxy;
 mod codex;
 mod game_mode;
 mod models;
+mod opencode;
 mod popup;
 mod tray;
 mod zai;
@@ -93,13 +96,21 @@ pub async fn collect_all_quotas(client: &reqwest::Client) -> AllQuotasSnapshot {
         r
     };
 
-    let (antigravity, codex, zai) = tokio::join!(ag_fut, codex_fut, zai_fut);
-    log_debug("collect_all_quotas: all 3 done!");
+    let claude_fut = async {
+        log_debug("collect_all_quotas: fetching claude");
+        let r = claude::fetch_claude_quota(client).await;
+        log_debug("collect_all_quotas: claude done");
+        r
+    };
+
+    let (antigravity, codex, zai, claude) = tokio::join!(ag_fut, codex_fut, zai_fut, claude_fut);
+    log_debug("collect_all_quotas: all 4 done!");
 
     AllQuotasSnapshot {
         antigravity,
         codex,
         zai,
+        claude,
         timestamp: Utc::now().to_rfc3339(),
     }
 }
@@ -114,23 +125,21 @@ fn write_snapshot(snapshot: &AllQuotasSnapshot) {
     }
 }
 
-async fn run_dashboard_server(shared_snapshot: Arc<RwLock<Option<AllQuotasSnapshot>>>) {
+async fn run_api_server(shared_snapshot: Arc<RwLock<Option<AllQuotasSnapshot>>>) {
     let listener = match tokio::net::TcpListener::bind("127.0.0.1:8420").await {
         Ok(l) => l,
         Err(_) => return,
     };
 
-    let dashboard_html = include_str!("../../dashboard.html");
-
     loop {
         if let Ok((mut stream, _)) = listener.accept().await {
             let snap_ref = shared_snapshot.clone();
             tokio::spawn(async move {
-                use tokio::io::{AsyncReadExt, AsyncWriteExt};
-                let mut buf = [0u8; 2048];
-                if let Ok(n) = stream.read(&mut buf).await {
-                    let req = String::from_utf8_lossy(&buf[..n]);
-                    if req.starts_with("GET /api/quota") {
+                use tokio::io::AsyncWriteExt;
+                if let Some((req, body)) = read_http_request(&mut stream).await {
+                    if let Some(response) = cliproxy_response(&req, &body, &snap_ref).await {
+                        let _ = stream.write_all(response.as_bytes()).await;
+                    } else if req.starts_with("GET /api/quota") {
                         let lock = snap_ref.read().await;
                         let body = if let Some(ref s) = *lock {
                             serde_json::to_string(s).unwrap_or_else(|_| "{}".into())
@@ -147,13 +156,6 @@ async fn run_dashboard_server(shared_snapshot: Arc<RwLock<Option<AllQuotasSnapsh
                         popup::show_popup();
                         let response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 2\r\nConnection: close\r\n\r\nOK";
                         let _ = stream.write_all(response.as_bytes()).await;
-                    } else if req.starts_with("GET / ") || req.starts_with("GET /dashboard") {
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-                            dashboard_html.len(),
-                            dashboard_html
-                        );
-                        let _ = stream.write_all(response.as_bytes()).await;
                     } else {
                         let not_found = "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                         let _ = stream.write_all(not_found.as_bytes()).await;
@@ -162,6 +164,73 @@ async fn run_dashboard_server(shared_snapshot: Arc<RwLock<Option<AllQuotasSnapsh
             });
         }
     }
+}
+
+/// Reads the request head and, when `Content-Length` is present, its body (capped at 64 KiB).
+async fn read_http_request(stream: &mut tokio::net::TcpStream) -> Option<(String, Vec<u8>)> {
+    use tokio::io::AsyncReadExt;
+    const MAX: usize = 64 * 1024;
+    let mut buf = Vec::with_capacity(2048);
+    let mut chunk = [0u8; 4096];
+    let head_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await.ok()?.ok()?;
+        if n == 0 || buf.len() + n > MAX {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let content_length = head.lines()
+        .filter_map(|line| line.split_once(':'))
+        .find(|(name, _)| name.trim().eq_ignore_ascii_case("content-length"))
+        .and_then(|(_, value)| value.trim().parse::<usize>().ok())
+        .unwrap_or(0);
+    if head_end + content_length > MAX {
+        return None;
+    }
+    while buf.len() < head_end + content_length {
+        let n = tokio::time::timeout(Duration::from_secs(5), stream.read(&mut chunk)).await.ok()?.ok()?;
+        if n == 0 {
+            return None;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
+    let body = buf[head_end..head_end + content_length].to_vec();
+    Some((head, body))
+}
+
+/// CLIProxyAPI-compatible routes for T3 Code's usage-limit sources. `None` = not a hub route.
+async fn cliproxy_response(
+    req: &str,
+    body: &[u8],
+    snapshot: &Arc<RwLock<Option<AllQuotasSnapshot>>>,
+) -> Option<String> {
+    let mut request_line = req.lines().next()?.split_whitespace();
+    let (method, path) = (request_line.next()?, request_line.next()?);
+    let route = path.split('?').next()?.strip_prefix("/v0/management/")?;
+    let authorized = req.lines().any(|line| line.split_once(':').is_some_and(|(name, value)| {
+        name.trim().eq_ignore_ascii_case("authorization")
+            && value.trim().strip_prefix("Bearer ").is_some_and(|key| !key.trim().is_empty())
+    }));
+    let lock = snapshot.read().await;
+    let (status, payload) = match (method, route, authorized, lock.as_ref()) {
+        (_, _, false, _) => ("401 Unauthorized", serde_json::json!({ "error": "missing management key" })),
+        (_, _, true, None) => ("503 Service Unavailable", serde_json::json!({ "error": "no snapshot yet" })),
+        ("GET", "auth-files", true, Some(snap)) => ("200 OK", cliproxy::auth_files(snap)),
+        ("POST", "api-call", true, Some(snap)) => match serde_json::from_slice(body) {
+            Ok(request) => ("200 OK", cliproxy::api_call(snap, &request)),
+            Err(_) => ("400 Bad Request", serde_json::json!({ "error": "invalid JSON" })),
+        },
+        _ => ("404 Not Found", serde_json::json!({ "error": "unsupported route" })),
+    };
+    let payload = payload.to_string();
+    Some(format!(
+        "HTTP/1.1 {status}\r\nContent-Type: application/json; charset=utf-8\r\nCache-Control: no-store\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+        payload.len()
+    ))
 }
 
 struct AppState {
@@ -392,7 +461,10 @@ fn main() {
         }
         return;
     }
-    auto_reset::ENABLED.store(args.iter().any(|arg| arg == "--auto-redeem-resets"), Ordering::Relaxed);
+    auto_reset::ENABLED.store(
+        !args.iter().any(|arg| arg == "--no-auto-redeem-resets"),
+        Ordering::Relaxed,
+    );
 
     // CLI mode: --json
     if args.iter().any(|a| a == "--json") {
@@ -431,6 +503,17 @@ fn main() {
                 println!(" - {}: rem={:?}% (reset: {:?})", l.kind, l.remaining_percent, l.reset_in);
             }
         }
+        println!("\n=== CLAUDE CODE ===");
+        println!("Status: {}", snapshot.claude.status);
+        if let Some(ref e) = snapshot.claude.error {
+            println!("Error: {}", e);
+        }
+        if let Some(ref d) = snapshot.claude.data {
+            println!("Plan: {}", d.plan.as_deref().unwrap_or("?"));
+            for w in &d.windows {
+                println!(" - {}: rem={:?}% (reset: {:?})", w.label, w.remaining_percent, w.resets_in);
+            }
+        }
         return;
     }
 
@@ -442,9 +525,12 @@ fn main() {
         if GetLastError() == windows::Win32::Foundation::ERROR_ALREADY_EXISTS {
             log_debug("Another instance is already running according to mutex. Exiting.");
             if args.iter().any(|a| a == "--popup" || a == "--show") {
-                let _ = std::process::Command::new("powershell")
-                    .args(["-NoProfile", "-Command", "Invoke-RestMethod -Uri 'http://127.0.0.1:8420/popup' -TimeoutSec 1"])
-                    .output();
+                let _ = rt.block_on(
+                    client
+                        .get("http://127.0.0.1:8420/popup")
+                        .timeout(Duration::from_secs(1))
+                        .send(),
+                );
             }
             return;
         }
@@ -454,8 +540,8 @@ fn main() {
     let shared_snapshot = Arc::new(RwLock::new(None));
 
     // Spawn internal HTTP server on 127.0.0.1:8420 for /api/quota and /popup
-    rt.spawn(run_dashboard_server(shared_snapshot.clone()));
-    log_debug("Dashboard server task spawned");
+    rt.spawn(run_api_server(shared_snapshot.clone()));
+    log_debug("API server task spawned");
 
     // Initialize native popup window
     let _popup_hwnd = popup::init_popup();
@@ -551,13 +637,17 @@ fn main() {
                     let Some(mut snapshot) = snapshot else { continue; };
                     let codex = auto_reset::redeem_due(&snapshot).await;
                     let zai = zai::redeem_due(&client, &snapshot.zai).await;
+                    let claude = claude::redeem_due(&client, &snapshot.claude).await;
                     if let Err(error) = &codex { log_debug(&format!("Canje automático Codex pendiente: {}", error)); }
                     if let Err(error) = &zai { log_debug(&format!("Canje automático Z.AI pendiente: {}", error)); }
+                    if let Err(error) = &claude { log_debug(&format!("Canje automático Claude pendiente: {}", error)); }
                     let codex_changed = matches!(codex, Ok(true));
                     let zai_changed = matches!(zai, Ok(true));
+                    let claude_changed = matches!(claude, Ok(true));
                     if codex_changed { snapshot.codex = codex::fetch_codex_quota(&client).await; }
                     if zai_changed { snapshot.zai = zai::fetch_zai_quota(&client).await; }
-                    if codex_changed || zai_changed {
+                    if claude_changed { snapshot.claude = claude::fetch_claude_quota(&client).await; }
+                    if codex_changed || zai_changed || claude_changed {
                         log_debug("Canje automático confirmado; cuotas actualizadas");
                         snapshot.timestamp = Utc::now().to_rfc3339();
                         let raw = Box::into_raw(Box::new(snapshot)) as usize;

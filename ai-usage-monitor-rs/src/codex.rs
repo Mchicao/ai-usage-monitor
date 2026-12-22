@@ -119,53 +119,36 @@ fn codex_credentials() -> Vec<(String, String, String)> {
         }
     }
 
-    // 3. OpenCode: check auth.json first
-    let mut opencode_token_found = false;
-    let opencode_auth_path = home
-        .join(".local")
-        .join("share")
-        .join("opencode")
-        .join("auth.json");
-    if let Ok(c) = fs::read_to_string(&opencode_auth_path) {
-        if let Ok(v) = serde_json::from_str::<Value>(&c) {
-            if let Some(tok) = v
-                .get("openai")
-                .and_then(|p| p.get("access"))
-                .and_then(|t| t.as_str())
-            {
+    // 3. OpenCode: read opencode.db directly (read-only SQLite + mtime cache)
+    // without spawning `opencode.exe`. Fall back to legacy auth.json only if no
+    // valid token was found in SQLite.
+    let mut opencode_valid_found = false;
+    for value in crate::opencode::credentials_for("openai") {
+        if let Some(tok) = value.get("access").and_then(|t| t.as_str()) {
+            if !tok.is_empty() {
                 if !token_is_expired(tok) {
-                    candidates.push(("OpenCode".to_string(), tok.to_string()));
-                    opencode_token_found = true;
+                    opencode_valid_found = true;
                 }
+                candidates.push(("OpenCode".to_string(), tok.to_string()));
             }
         }
     }
 
-    // If not found or expired, run `opencode auth export openai`
-    if !opencode_token_found {
-        let mut cmd = std::process::Command::new("opencode");
-        cmd.args(["auth", "export", "openai"]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x08000000); // CREATE_NO_WINDOW
-        }
-        if let Ok(output) = cmd.output() {
-            if output.status.success() {
-                if let Ok(val) = serde_json::from_slice::<Value>(&output.stdout) {
-                    if let Some(arr) = val.as_array() {
-                        for item in arr {
-                            if let Some(access) = item
-                                .get("value")
-                                .and_then(|v| v.get("access"))
-                                .and_then(|a| a.as_str())
-                            {
-                                if !access.is_empty() {
-                                    candidates.push(("OpenCode".to_string(), access.to_string()));
-                                    break;
-                                }
-                            }
-                        }
+    if !opencode_valid_found {
+        let opencode_auth_path = home
+            .join(".local")
+            .join("share")
+            .join("opencode")
+            .join("auth.json");
+        if let Ok(c) = fs::read_to_string(&opencode_auth_path) {
+            if let Ok(v) = serde_json::from_str::<Value>(&c) {
+                if let Some(tok) = v
+                    .get("openai")
+                    .and_then(|p| p.get("access"))
+                    .and_then(|t| t.as_str())
+                {
+                    if !tok.is_empty() && !token_is_expired(tok) {
+                        candidates.push(("OpenCode".to_string(), tok.to_string()));
                     }
                 }
             }
@@ -230,6 +213,7 @@ fn normalise_reset_credits(payload: &Value) -> ResetCredits {
         .map(|credit| ResetCredit {
             id: credit.get("id").and_then(Value::as_str).map(str::to_owned),
             expires_at: credit.get("expires_at").and_then(Value::as_str).map(str::to_owned),
+            kind: None,
         }).collect();
     credits.sort_by_key(|credit| credit.expires_at.as_deref()
         .and_then(|s| DateTime::parse_from_rfc3339(s).ok()).map(|date| date.timestamp()).unwrap_or(i64::MAX));

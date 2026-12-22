@@ -43,6 +43,8 @@ pub struct ResetCredits {
 pub struct ResetCredit {
     pub id: Option<String>,
     pub expires_at: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kind: Option<String>,
 }
 
 impl ResetCredits {
@@ -150,6 +152,32 @@ impl ZaiData {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaudeWindow {
+    /// "5h", "7d", "7d Opus", "7d Sonnet"
+    pub label: String,
+    pub used_percent: Option<f64>,
+    pub remaining_percent: Option<f64>,
+    pub resets_at: Option<String>,
+    pub resets_in: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaudeData {
+    pub plan: Option<String>,
+    pub windows: Vec<ClaudeWindow>,
+    #[serde(default)]
+    pub extra_usage_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_credits: Option<ResetCredits>,
+}
+
+impl ClaudeData {
+    pub fn min_remaining(&self) -> Option<f64> {
+        self.windows.iter().filter_map(|w| w.remaining_percent).min_by(|a, b| a.total_cmp(b))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceResult<T> {
     pub status: String,
     pub data: Option<T>,
@@ -158,11 +186,19 @@ pub struct ServiceResult<T> {
     pub error: Option<String>,
 }
 
+impl<T> Default for ServiceResult<T> {
+    fn default() -> Self {
+        Self { status: "error".into(), data: None, source: None, error: Some("Sin datos".into()) }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AllQuotasSnapshot {
     pub antigravity: ServiceResult<AntigravityData>,
     pub codex: ServiceResult<CodexData>,
     pub zai: ServiceResult<ZaiData>,
+    #[serde(default)]
+    pub claude: ServiceResult<ClaudeData>,
     pub timestamp: String,
 }
 

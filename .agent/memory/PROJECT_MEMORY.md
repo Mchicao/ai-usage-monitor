@@ -71,3 +71,12 @@
 - El usuario reportó que los vencimientos del popup mostraban `UTC-03:00` y pidió horario de Chile. El equipo ya usa la zona `Pacific SA Standard Time` (Santiago, DST activo, -03:00), así que la hora era correcta; el problema era la etiqueta.
 - `format_local_datetime` (Rust `models.rs`) y `_format_local_datetime` (`ai_quota_widget.py`) ahora rinden `dd/mm HH:MM (hora de Chile)` usando la zona local del sistema, de modo que el cambio de horario de abril lo aplica Windows.
 - Prueba Rust ajustada (`codex.rs`) para exigir la nueva etiqueta. Validación: 6 pruebas Rust, 25 + 7 Python y Ruff F,E9 correctos; release recompilado y relanzado por la tarea `AI Usage Monitor Rust` (PID 17284, puerto 8420 propio).
+
+### 2026-11-03 - Equipo C:\Proyectos (matia): solo Rust al inicio + cuota Claude Code
+
+- Autostart Python: la tarea `\AI Usage Monitor` (wscript -> launch_tray_widget.vbs) seguía activa en este equipo; se **deshabilitó** (no eliminada). Rust arranca vía HKCU Run `AIUsageMonitor` (sin --auto-redeem-resets).
+- Nuevo `ai-usage-monitor-rs/src/claude.rs`: lee `~/.claude/.credentials.json` (o `CLAUDE_CONFIG_DIR`) y hace GET `https://api.anthropic.com/api/oauth/usage` con `anthropic-beta: oauth-2025-04-20`. Solo lectura; nunca refresca el token (rotaría el refresh token de Claude Code). Token vencido => mensaje "abre Claude Code". Ante fallos reutiliza el último dato válido marcado como caché.
+- Snapshot gana `claude` (serde default). Popup: tarjeta Claude primero; alto ahora limitado por el área de trabajo, no 750px fijos. Bandeja: 4 barras (AGY, Codex, Z.AI, Claude). Tooltip con `CC:%` y truncado seguro por UTF-16. dashboard.html con tarjeta Claude.
+- Validación: 8 pruebas Rust, release compilado y relanzado; /api/quota devolvió Claude pro 5h 65% / 7d 95% y AGY/Codex/Z.AI ok.
+- Dashboard web HTML removido del binario Rust (devuelve 404); se mantiene el endpoint `/api/quota` y `/popup`.
+- Creada skill `ai-quota` con documentación de consulta (API local 8420 y snapshot fallback) y distribuida a todos los agentes mediante Skillshare sync (Codex, Gemini, Antigravity, Hermes, Cursor, OpenCode, Pi, Qoder, ZCode y Agents).

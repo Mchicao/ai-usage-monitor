@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::models::AllQuotasSnapshot;
+use crate::models::{AllQuotasSnapshot, QuotaGroup};
 
 fn reset_lines(credits: &crate::models::ResetCredits) -> Vec<String> {
     let mut lines = credits.display_lines();
@@ -27,6 +27,39 @@ fn zai_lines(result: &crate::models::ServiceResult<crate::models::ZaiData>) -> V
 
 fn zai_height(result: &crate::models::ServiceResult<crate::models::ZaiData>) -> i32 {
     (44 + zai_lines(result).len() as i32 * 18).max(100)
+}
+
+fn claude_reset_lines(result: &crate::models::ServiceResult<crate::models::ClaudeData>) -> Vec<String> {
+    let Some(credits) = result.data.as_ref().and_then(|d| d.reset_credits.as_ref()) else {
+        return Vec::new();
+    };
+    let mut lines = credits.display_lines();
+    lines.push(crate::claude::auto_reset_status().to_owned());
+    lines
+}
+
+fn claude_height(result: &crate::models::ServiceResult<crate::models::ClaudeData>) -> i32 {
+    let windows = result.data.as_ref().map(|d| d.windows.len() as i32).unwrap_or(0);
+    let error_line = if result.data.is_some() && result.error.is_some() { 18 } else { 0 };
+    let credits_extra = claude_reset_lines(result).len() as i32 * 18;
+    44 + windows * 30 + 20 + error_line + credits_extra
+}
+
+/// Ventanas disponibles de una familia AGY, de menor a mayor duración: (etiqueta, restante, reset).
+fn antigravity_rows(group: &QuotaGroup) -> Vec<(&'static str, f64, &str)> {
+    let mut rows = Vec::with_capacity(2);
+    if let Some(pct) = group.remaining_5h_percent {
+        rows.push(("5h", pct, group.reset_5h_in.as_deref().unwrap_or("N/A")));
+    }
+    if let Some(pct) = group.weekly_remaining_percent {
+        rows.push(("7d", pct, group.reset_weekly_in.as_deref().unwrap_or("N/A")));
+    }
+    rows
+}
+
+/// Alto de la tarjeta AGY: una fila por ventana disponible, con la misma estructura que las tarjetas Codex.
+fn antigravity_height(group: &QuotaGroup) -> i32 {
+    44 + antigravity_rows(group).len() as i32 * 30 + 20
 }
 
 static POPUP_HWND: AtomicUsize = AtomicUsize::new(0);
@@ -132,7 +165,7 @@ pub fn hide_popup() {
 
 pub fn show_popup() {
     let Some(hwnd) = get_popup_hwnd() else { return; };
-    let h = calculate_content_height();
+    let content_h = calculate_content_height();
 
     unsafe {
         let mut wa = RECT::default();
@@ -143,6 +176,8 @@ pub fn show_popup() {
             SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
         );
 
+        let max_h = (wa.bottom - wa.top - 24).max(320);
+        let h = content_h.min(max_h);
         let width = 350;
         let x = wa.right - width - 16;
         let y = wa.bottom - h - 12;
@@ -185,8 +220,8 @@ fn calculate_content_height() -> i32 {
 
     // Antigravity cards
     if let Some(ref a) = snap.antigravity.data {
-        for _ in &a.groups {
-            h += 70;
+        for g in &a.groups {
+            h += antigravity_height(g) + 8;
         }
     }
 
@@ -209,8 +244,11 @@ fn calculate_content_height() -> i32 {
     // ZAI card
     h += zai_height(&snap.zai) + 8;
 
+    // Claude Code card
+    h += claude_height(&snap.claude) + 8;
+
     h += 16;
-    h.clamp(320, 750)
+    h.max(320)
 }
 
 unsafe extern "system" fn popup_wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
@@ -364,6 +402,40 @@ unsafe fn draw_progress_bar(hdc: HDC, x: i32, y: i32, w: i32, h: i32, pct: Optio
     }
 }
 
+/// Fila de ventana compartida por las tarjetas AGY y Codex: etiqueta "5h"/"7d", barra y porcentaje grande.
+unsafe fn draw_window_row(
+    hdc: HDC,
+    card_x: i32,
+    card_w: i32,
+    win_y: i32,
+    label: &str,
+    pct: f64,
+    label_font: HFONT,
+    pct_font: HFONT,
+) {
+    unsafe {
+        let _ = SelectObject(hdc, label_font);
+        let _ = SetTextColor(hdc, COLORREF(COLOR_MUTED));
+        draw_text_helper(
+            hdc,
+            label,
+            RECT { left: card_x + 12, top: win_y + 2, right: card_x + 36, bottom: win_y + 22 },
+            DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+        );
+
+        draw_progress_bar(hdc, card_x + 40, win_y + 7, card_w - 110, 10, Some(pct));
+
+        let _ = SelectObject(hdc, pct_font);
+        let _ = SetTextColor(hdc, COLORREF(pct_color(Some(pct))));
+        draw_text_helper(
+            hdc,
+            &format!("{:.0}%", pct),
+            RECT { left: card_x + card_w - 65, top: win_y - 2, right: card_x + card_w - 12, bottom: win_y + 22 },
+            DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+        );
+    }
+}
+
 unsafe fn render_popup_ui(hdc: HDC, total_w: i32, total_h: i32) {
     unsafe {
         // Fill window background
@@ -420,10 +492,100 @@ unsafe fn render_popup_ui(hdc: HDC, total_w: i32, total_h: i32) {
         let card_w = total_w - 28;
         let mut cur_y = 52;
 
-        // 2. Antigravity Cards (Claude, Gemini, Argon)
+        // 1b. Claude Code Card
+        {
+            let cl = &snap.claude;
+            let card_h = claude_height(cl);
+            draw_rounded_card(hdc, card_x, cur_y, card_w, card_h, COLOR_CARD);
+
+            let plan = cl.data.as_ref().and_then(|d| d.plan.as_deref()).unwrap_or("").to_uppercase();
+            let title = if plan.is_empty() { "🟠 Claude Code".to_string() } else { format!("🟠 Claude Code · {}", plan) };
+            let _ = SelectObject(hdc, font_card_title);
+            let _ = SetTextColor(hdc, COLORREF(COLOR_TEXT));
+            draw_text_helper(
+                hdc,
+                &title,
+                RECT { left: card_x + 12, top: cur_y + 8, right: card_x + card_w - 12, bottom: cur_y + 26 },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+            );
+
+            let mut win_y = cur_y + 30;
+            let windows = cl.data.as_ref().map(|d| d.windows.as_slice()).unwrap_or(&[]);
+            for w in windows {
+                let _ = SelectObject(hdc, font_win_label);
+                let _ = SetTextColor(hdc, COLORREF(COLOR_MUTED));
+                // "7d Opus" no cabe en 24px: se abrevia a la inicial del modelo.
+                let short = match w.label.as_str() { "7d Opus" => "7dO", "7d Sonnet" => "7dS", other => other };
+                draw_text_helper(
+                    hdc,
+                    short,
+                    RECT { left: card_x + 12, top: win_y + 2, right: card_x + 40, bottom: win_y + 22 },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                );
+                draw_progress_bar(hdc, card_x + 42, win_y + 7, card_w - 112, 10, w.remaining_percent);
+                let _ = SelectObject(hdc, font_pct_big);
+                let _ = SetTextColor(hdc, COLORREF(pct_color(w.remaining_percent)));
+                let pct_text = w.remaining_percent.map(|p| format!("{:.0}%", p)).unwrap_or_else(|| "N/A".into());
+                draw_text_helper(
+                    hdc,
+                    &pct_text,
+                    RECT { left: card_x + card_w - 65, top: win_y - 2, right: card_x + card_w - 12, bottom: win_y + 22 },
+                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
+                );
+                win_y += 30;
+            }
+
+            let _ = SelectObject(hdc, font_sub);
+            let (sub_text, sub_color) = if windows.is_empty() {
+                (cl.error.clone().unwrap_or_else(|| "Cuota Claude no disponible".into()), COLOR_YELLOW)
+            } else {
+                let resets = windows
+                    .iter()
+                    .filter(|w| w.label == "5h" || w.label == "7d")
+                    .map(|w| format!("Reset {}: {}", w.label, w.resets_in.as_deref().unwrap_or("N/A")))
+                    .collect::<Vec<_>>()
+                    .join(" · ");
+                (resets, COLOR_MUTED)
+            };
+            let _ = SetTextColor(hdc, COLORREF(sub_color));
+            draw_text_helper(
+                hdc,
+                &sub_text,
+                RECT { left: card_x + 12, top: win_y + 2, right: card_x + card_w - 12, bottom: win_y + 18 },
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+            );
+            let mut extra_y = win_y + 18;
+            if !windows.is_empty() {
+                if let Some(ref err) = cl.error {
+                    let _ = SetTextColor(hdc, COLORREF(COLOR_YELLOW));
+                    draw_text_helper(
+                        hdc,
+                        err,
+                        RECT { left: card_x + 12, top: extra_y, right: card_x + card_w - 12, bottom: extra_y + 16 },
+                        DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                    );
+                    extra_y += 18;
+                }
+            }
+            let _ = SetTextColor(hdc, COLORREF(COLOR_MUTED));
+            for line in claude_reset_lines(cl) {
+                draw_text_helper(
+                    hdc,
+                    &line,
+                    RECT { left: card_x + 12, top: extra_y, right: card_x + card_w - 12, bottom: extra_y + 16 },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
+                );
+                extra_y += 18;
+            }
+
+            cur_y += card_h + 8;
+        }
+
+        // 2. Antigravity Cards (Claude, Gemini, Argon): una fila por ventana, como las tarjetas Codex
         if let Some(ref a) = snap.antigravity.data {
             for g in &a.groups {
-                let card_h = 62;
+                let rows = antigravity_rows(g);
+                let card_h = antigravity_height(g);
                 draw_rounded_card(hdc, card_x, cur_y, card_w, card_h, COLOR_CARD);
 
                 // Title: "🛸 AGY · {label}"
@@ -432,42 +594,31 @@ unsafe fn render_popup_ui(hdc: HDC, total_w: i32, total_h: i32) {
                 draw_text_helper(
                     hdc,
                     &format!("🛸 AGY · {}", g.label),
-                    RECT { left: card_x + 12, top: cur_y + 8, right: card_x + card_w - 70, bottom: cur_y + 26 },
+                    RECT { left: card_x + 12, top: cur_y + 8, right: card_x + card_w - 12, bottom: cur_y + 26 },
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
 
-                // Pct
-                let pct = g.remaining_5h_percent.or(g.weekly_remaining_percent);
-                let _ = SelectObject(hdc, font_pct);
-                let _ = SetTextColor(hdc, COLORREF(pct_color(pct)));
-                let pct_text = pct.map(|p| format!("{:.0}%", p)).unwrap_or_else(|| "N/A".to_string());
-                draw_text_helper(
-                    hdc,
-                    &pct_text,
-                    RECT { left: card_x + card_w - 65, top: cur_y + 8, right: card_x + card_w - 12, bottom: cur_y + 26 },
-                    DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-                );
-
-                // Progress bar
-                draw_progress_bar(hdc, card_x + 12, cur_y + 30, card_w - 24, 6, pct);
-
-                // Subtitle
-                let mut sub_parts = Vec::new();
-                if let Some(p5) = g.remaining_5h_percent {
-                    let rst = g.reset_5h_in.as_deref().unwrap_or("N/A");
-                    sub_parts.push(format!("5h {:.0}% (Reset: {})", p5, rst));
+                let mut win_y = cur_y + 30;
+                for (name, pct, _) in &rows {
+                    draw_window_row(hdc, card_x, card_w, win_y, name, *pct, font_win_label, font_pct_big);
+                    win_y += 30;
                 }
-                if let Some(pw) = g.weekly_remaining_percent {
-                    let rst = g.reset_weekly_in.as_deref().unwrap_or("N/A");
-                    sub_parts.push(format!("7d {:.0}% (Reset: {})", pw, rst));
-                }
-                let sub_text = sub_parts.join(" · ");
+
+                // Subtitle: reset de cada ventana disponible
+                let (sub_text, sub_color) = if rows.is_empty() {
+                    ("Cuota no disponible".to_string(), COLOR_YELLOW)
+                } else {
+                    (
+                        rows.iter().map(|(w, _, r)| format!("Reset {}: {}", w, r)).collect::<Vec<_>>().join(" · "),
+                        COLOR_MUTED,
+                    )
+                };
                 let _ = SelectObject(hdc, font_sub);
-                let _ = SetTextColor(hdc, COLORREF(COLOR_MUTED));
+                let _ = SetTextColor(hdc, COLORREF(sub_color));
                 draw_text_helper(
                     hdc,
                     &sub_text,
-                    RECT { left: card_x + 12, top: cur_y + 40, right: card_x + card_w - 12, bottom: cur_y + 56 },
+                    RECT { left: card_x + 12, top: win_y + 2, right: card_x + card_w - 12, bottom: win_y + 18 },
                     DT_LEFT | DT_VCENTER | DT_SINGLELINE,
                 );
 
@@ -509,29 +660,7 @@ unsafe fn render_popup_ui(hdc: HDC, total_w: i32, total_h: i32) {
 
                 let mut win_y = cur_y + 30;
                 for (name, pct, _) in &windows {
-                    // Window label "5h" / "7d"
-                    let _ = SelectObject(hdc, font_win_label);
-                    let _ = SetTextColor(hdc, COLORREF(COLOR_MUTED));
-                    draw_text_helper(
-                        hdc,
-                        name,
-                        RECT { left: card_x + 12, top: win_y + 2, right: card_x + 36, bottom: win_y + 22 },
-                        DT_LEFT | DT_VCENTER | DT_SINGLELINE,
-                    );
-
-                    // Progress bar
-                    draw_progress_bar(hdc, card_x + 40, win_y + 7, card_w - 110, 10, Some(*pct));
-
-                    // Big percentage
-                    let _ = SelectObject(hdc, font_pct_big);
-                    let _ = SetTextColor(hdc, COLORREF(pct_color(Some(*pct))));
-                    draw_text_helper(
-                        hdc,
-                        &format!("{:.0}%", pct),
-                        RECT { left: card_x + card_w - 65, top: win_y - 2, right: card_x + card_w - 12, bottom: win_y + 22 },
-                        DT_RIGHT | DT_VCENTER | DT_SINGLELINE,
-                    );
-
+                    draw_window_row(hdc, card_x, card_w, win_y, name, *pct, font_win_label, font_pct_big);
                     win_y += 30;
                 }
 
@@ -621,5 +750,135 @@ unsafe fn render_popup_ui(hdc: HDC, total_w: i32, total_h: i32) {
         let _ = DeleteObject(font_pct_big);
         let _ = DeleteObject(font_sub);
         let _ = DeleteObject(font_win_label);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(five: Option<f64>, weekly: Option<f64>) -> QuotaGroup {
+        QuotaGroup {
+            label: "Gemini".into(),
+            remaining_5h_percent: five,
+            reset_5h_at: None,
+            reset_5h_in: five.map(|_| "N/A".to_string()),
+            weekly_remaining_percent: weekly,
+            reset_weekly_at: None,
+            reset_weekly_in: weekly.map(|_| "3d 16h".to_string()),
+            model_count: 0,
+        }
+    }
+
+    #[test]
+    fn card_shows_one_row_per_window() {
+        // La semanal agotada ya no queda oculta tras una barra única gobernada por la de 5h.
+        let gemini = group(Some(68.9), Some(0.0));
+
+        assert_eq!(antigravity_rows(&gemini), vec![("5h", 68.9, "N/A"), ("7d", 0.0, "3d 16h")]);
+        assert_eq!(antigravity_height(&gemini), 124);
+    }
+
+    #[test]
+    fn card_height_follows_available_windows() {
+        // Una familia que solo expone semanal (Argon) conserva una fila, sin inventar la ventana de 5h.
+        assert_eq!(antigravity_rows(&group(None, Some(35.0))), vec![("7d", 35.0, "3d 16h")]);
+        assert_eq!(antigravity_height(&group(None, Some(35.0))), 94);
+        assert_eq!(antigravity_height(&group(Some(10.0), None)), 94);
+        assert!(antigravity_rows(&group(None, None)).is_empty());
+    }
+
+    fn colorref_to_rgba(c: u32) -> image::Rgba<u8> {
+        image::Rgba([c as u8, (c >> 8) as u8, (c >> 16) as u8, 255])
+    }
+
+    /// Renderiza el popup con el código de dibujo real sobre un bitmap de 32 bpp.
+    fn render_popup_pixels(snapshot: &AllQuotasSnapshot) -> image::RgbaImage {
+        *POPUP_SNAPSHOT.lock().unwrap() = Some(snapshot.clone());
+        let (w, h) = (350, calculate_content_height());
+        unsafe {
+            let hdc = CreateCompatibleDC(None);
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: w,
+                    biHeight: -h,
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..std::mem::zeroed()
+                },
+                ..std::mem::zeroed()
+            };
+            let mut bits: *mut std::ffi::c_void = std::ptr::null_mut();
+            let bmp = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            let old = SelectObject(hdc, bmp);
+            render_popup_ui(hdc, w, h);
+            let mut bgra = std::slice::from_raw_parts(bits as *const u8, (w * h * 4) as usize).to_vec();
+            let _ = SelectObject(hdc, old);
+            let _ = DeleteObject(bmp);
+            let _ = DeleteDC(hdc);
+            for chunk in bgra.chunks_exact_mut(4) {
+                chunk.swap(0, 2);
+                chunk[3] = 255;
+            }
+            image::RgbaImage::from_raw(w as u32, h as u32, bgra).unwrap()
+        }
+    }
+
+    fn count_exact(img: &image::RgbaImage, x0: u32, y0: u32, x1: u32, y1: u32, want: u32) -> usize {
+        let want = colorref_to_rgba(want);
+        (y0..y1).map(|y| (x0..x1).filter(|&x| *img.get_pixel(x, y) == want).count()).sum()
+    }
+
+    #[test]
+    fn renders_one_bar_per_window_with_its_own_color() {
+        // Semanal agotada con la de 5h sana: cada ventana conserva su barra y su color.
+        let families = [
+            ("Claude y GPT", group(Some(100.0), Some(100.0))),
+            ("Gemini", group(Some(68.9), Some(0.0))),
+            ("Gemini 4 Argon", group(None, Some(35.0))),
+        ];
+        let snapshot = AllQuotasSnapshot {
+            antigravity: crate::models::ServiceResult {
+                status: "ok".into(),
+                data: Some(crate::models::AntigravityData {
+                    timestamp: String::new(),
+                    method: "agy".into(),
+                    groups: families
+                        .iter()
+                        .map(|(label, g)| QuotaGroup { label: label.to_string(), ..g.clone() })
+                        .collect(),
+                    stale: false,
+                }),
+                source: None,
+                error: None,
+            },
+            codex: crate::models::ServiceResult::default(),
+            zai: crate::models::ServiceResult::default(),
+            claude: crate::models::ServiceResult::default(),
+            timestamp: String::new(),
+        };
+        let img = render_popup_pixels(&snapshot);
+
+        // Claude Code (64 px) arranca en y=52 y "Claude y GPT" (124 px) en y=124: Gemini arranca en y=256,
+        // con la fila 5h en y=286 y la 7d en y=316. Argon (94 px) arranca en y=388, fila en y=418.
+        assert_eq!(*img.get_pixel(60, 297), colorref_to_rgba(COLOR_GREEN)); // 5h al 69 %: relleno verde
+        assert_eq!(*img.get_pixel(60, 327), colorref_to_rgba(COLOR_BAR_BG)); // 7d al 0 %: sin relleno
+        assert_eq!(*img.get_pixel(60, 429), colorref_to_rgba(COLOR_YELLOW)); // Argon 7d al 35 %: amarillo
+        // El porcentaje de cada ventana se imprime con su propio color.
+        assert!(count_exact(&img, 271, 284, 324, 308, COLOR_GREEN) > 0);
+        assert!(count_exact(&img, 271, 314, 324, 338, COLOR_RED) > 0);
+    }
+
+    /// Vista previa manual del popup a partir de un snapshot guardado:
+    /// `AI_POPUP_PREVIEW_SNAPSHOT=quota_snapshot.json AI_POPUP_PREVIEW_OUT=x.png cargo test --release render_preview -- --ignored`
+    #[test]
+    #[ignore]
+    fn render_preview() {
+        let path = std::env::var("AI_POPUP_PREVIEW_SNAPSHOT").expect("AI_POPUP_PREVIEW_SNAPSHOT");
+        let out = std::env::var("AI_POPUP_PREVIEW_OUT").expect("AI_POPUP_PREVIEW_OUT");
+        let snapshot: AllQuotasSnapshot = serde_json::from_str(&std::fs::read_to_string(path).unwrap()).unwrap();
+        render_popup_pixels(&snapshot).save(out).unwrap();
     }
 }

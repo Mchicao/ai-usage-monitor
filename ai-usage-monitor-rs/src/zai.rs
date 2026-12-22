@@ -1,4 +1,4 @@
-use std::{env, fs, path::PathBuf, process::Command};
+use std::{env, fs, path::PathBuf};
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 use crate::models::{format_countdown_unix, ServiceResult, ZaiData, ZaiLimit, ZaiReset, ZaiResets};
@@ -21,9 +21,22 @@ fn api_key() -> Option<String> {
             if !key.trim().is_empty() { return Some(key.trim().to_owned()); }
         }
     }
+    if let Ok(custom_path) = env::var("ZAI_API_KEY_FILE") {
+        if let Ok(content) = fs::read_to_string(custom_path) {
+            if let Ok(body) = serde_json::from_str::<Value>(&content) {
+                if let Some(key) = body.pointer("/zai-coding-plan/key").and_then(Value::as_str) {
+                    if !key.trim().is_empty() { return Some(key.trim().to_owned()); }
+                }
+            }
+        }
+    }
+    for value in crate::opencode::credentials_for("zai-coding-plan") {
+        if let Some(key) = value.get("key").and_then(Value::as_str) {
+            if !key.trim().is_empty() { return Some(key.trim().to_owned()); }
+        }
+    }
     let home = PathBuf::from(env::var("USERPROFILE").ok()?);
-    let path = env::var("ZAI_API_KEY_FILE").map(PathBuf::from)
-        .unwrap_or_else(|_| home.join(".local/share/opencode/auth.json"));
+    let path = home.join(".local/share/opencode/auth.json");
     if let Ok(content) = fs::read_to_string(path) {
         if let Ok(body) = serde_json::from_str::<Value>(&content) {
             if let Some(key) = body.pointer("/zai-coding-plan/key").and_then(Value::as_str) {
@@ -31,18 +44,7 @@ fn api_key() -> Option<String> {
             }
         }
     }
-    let mut command = Command::new("opencode");
-    command.args(["auth", "export", "zai-coding-plan"]);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        command.creation_flags(0x08000000);
-    }
-    let output = command.output().ok()?;
-    if !output.status.success() { return None; }
-    let body: Value = serde_json::from_slice(&output.stdout).ok()?;
-    body.as_array()?.iter().find_map(|entry| entry.pointer("/value/key")
-        .and_then(Value::as_str).filter(|key| !key.trim().is_empty()).map(|key| key.trim().to_owned()))
+    None
 }
 
 fn platform_token() -> Option<String> {
