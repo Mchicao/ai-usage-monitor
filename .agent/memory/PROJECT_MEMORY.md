@@ -80,3 +80,12 @@
 - Validación: 8 pruebas Rust, release compilado y relanzado; /api/quota devolvió Claude pro 5h 65% / 7d 95% y AGY/Codex/Z.AI ok.
 - Dashboard web HTML removido del binario Rust (devuelve 404); se mantiene el endpoint `/api/quota` y `/popup`.
 - Creada skill `ai-quota` con documentación de consulta (API local 8420 y snapshot fallback) y distribuida a todos los agentes mediante Skillshare sync (Codex, Gemini, Antigravity, Hermes, Cursor, OpenCode, Pi, Qoder, ZCode y Agents).
+
+### 2026-12-22 - Varias cuentas Claude
+
+- El equipo tiene dos sesiones de Claude Code: `~/.claude` (Pro) y `~/.claude_personal` (Team, creada el 2026-12-21). Pese al nombre del directorio, la segunda no es la personal: el widget nombra cada cuenta por su identidad (`oauthAccount`), no por la carpeta.
+- `claude.rs` descubre `~/.claude`, `~/.claude*` con sesión y `CLAUDE_CONFIG_DIR`; deduplica por cuenta + organización. Caché y backoff 429 son por cuenta.
+- Snapshot/API: `claude_accounts` (todas); `claude` sigue siendo la primera, por compatibilidad con la skill `ai-quota`.
+- Popup: tarjeta por cuenta con correo y color propio. Bandeja: una barra por cuenta (5 barras de 4 px).
+- Canje automático en `~/.claude` y, a petición del usuario (2026-12-22), también en `~/.claude_personal` (`AUTO_REDEEM_DIRS`). Una cuenta futura queda de solo lectura hasta que el usuario lo pida.
+- `--json`/`--print` escriben a CONOUT$ y no se pueden redirigir: para verificar, usar `/api/quota`. Los tests de popup comparten `POPUP_SNAPSHOT`: ejecutar `render_preview` por separado.

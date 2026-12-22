@@ -98,7 +98,7 @@ pub async fn collect_all_quotas(client: &reqwest::Client) -> AllQuotasSnapshot {
 
     let claude_fut = async {
         log_debug("collect_all_quotas: fetching claude");
-        let r = claude::fetch_claude_quota(client).await;
+        let r = claude::fetch_claude_accounts(client).await;
         log_debug("collect_all_quotas: claude done");
         r
     };
@@ -106,13 +106,16 @@ pub async fn collect_all_quotas(client: &reqwest::Client) -> AllQuotasSnapshot {
     let (antigravity, codex, zai, claude) = tokio::join!(ag_fut, codex_fut, zai_fut, claude_fut);
     log_debug("collect_all_quotas: all 4 done!");
 
-    AllQuotasSnapshot {
+    let mut snapshot = AllQuotasSnapshot {
         antigravity,
         codex,
         zai,
-        claude,
+        claude: Default::default(),
+        claude_accounts: Vec::new(),
         timestamp: Utc::now().to_rfc3339(),
-    }
+    };
+    snapshot.set_claude_accounts(claude);
+    snapshot
 }
 
 fn write_snapshot(snapshot: &AllQuotasSnapshot) {
@@ -503,15 +506,17 @@ fn main() {
                 println!(" - {}: rem={:?}% (reset: {:?})", l.kind, l.remaining_percent, l.reset_in);
             }
         }
-        println!("\n=== CLAUDE CODE ===");
-        println!("Status: {}", snapshot.claude.status);
-        if let Some(ref e) = snapshot.claude.error {
-            println!("Error: {}", e);
-        }
-        if let Some(ref d) = snapshot.claude.data {
-            println!("Plan: {}", d.plan.as_deref().unwrap_or("?"));
-            for w in &d.windows {
-                println!(" - {}: rem={:?}% (reset: {:?})", w.label, w.remaining_percent, w.resets_in);
+        for account in &snapshot.claude_accounts {
+            println!("\n=== CLAUDE · {} ({}) ===", account.label, account.email.as_deref().unwrap_or("sin correo"));
+            println!("Status: {}", account.usage.status);
+            if let Some(ref e) = account.usage.error {
+                println!("Error: {}", e);
+            }
+            if let Some(ref d) = account.usage.data {
+                println!("Plan: {}", d.plan.as_deref().unwrap_or("?"));
+                for w in &d.windows {
+                    println!(" - {}: rem={:?}% (reset: {:?})", w.label, w.remaining_percent, w.resets_in);
+                }
             }
         }
         return;
@@ -637,16 +642,15 @@ fn main() {
                     let Some(mut snapshot) = snapshot else { continue; };
                     let codex = auto_reset::redeem_due(&snapshot).await;
                     let zai = zai::redeem_due(&client, &snapshot.zai).await;
-                    let claude = claude::redeem_due(&client, &snapshot.claude).await;
+                    let (claude_changed, claude_errors) = claude::redeem_due(&client, &snapshot.claude_accounts).await;
                     if let Err(error) = &codex { log_debug(&format!("Canje automático Codex pendiente: {}", error)); }
                     if let Err(error) = &zai { log_debug(&format!("Canje automático Z.AI pendiente: {}", error)); }
-                    if let Err(error) = &claude { log_debug(&format!("Canje automático Claude pendiente: {}", error)); }
+                    for error in &claude_errors { log_debug(&format!("Canje automático Claude pendiente: {}", error)); }
                     let codex_changed = matches!(codex, Ok(true));
                     let zai_changed = matches!(zai, Ok(true));
-                    let claude_changed = matches!(claude, Ok(true));
                     if codex_changed { snapshot.codex = codex::fetch_codex_quota(&client).await; }
                     if zai_changed { snapshot.zai = zai::fetch_zai_quota(&client).await; }
-                    if claude_changed { snapshot.claude = claude::fetch_claude_quota(&client).await; }
+                    if claude_changed { snapshot.set_claude_accounts(claude::fetch_claude_accounts(&client).await); }
                     if codex_changed || zai_changed || claude_changed {
                         log_debug("Canje automático confirmado; cuotas actualizadas");
                         snapshot.timestamp = Utc::now().to_rfc3339();

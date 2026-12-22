@@ -177,6 +177,22 @@ impl ClaudeData {
     }
 }
 
+/// Una cuenta Claude con sesión en este equipo (un directorio de configuración de Claude Code).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ClaudeAccount {
+    /// Nombre corto: la organización en planes Team/Enterprise, la persona en el resto.
+    pub label: String,
+    #[serde(default)]
+    pub email: Option<String>,
+    /// Canjea resets automáticamente: solo los perfiles de `claude::AUTO_REDEEM_DIRS`.
+    #[serde(default)]
+    pub auto_redeem: bool,
+    /// Identidad interna (cuenta + organización); no se publica en la API.
+    #[serde(skip)]
+    pub key: String,
+    pub usage: ServiceResult<ClaudeData>,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServiceResult<T> {
     pub status: String,
@@ -197,9 +213,19 @@ pub struct AllQuotasSnapshot {
     pub antigravity: ServiceResult<AntigravityData>,
     pub codex: ServiceResult<CodexData>,
     pub zai: ServiceResult<ZaiData>,
+    /// Primera cuenta de `claude_accounts`; se conserva para los consumidores previos de la API.
     #[serde(default)]
     pub claude: ServiceResult<ClaudeData>,
+    #[serde(default)]
+    pub claude_accounts: Vec<ClaudeAccount>,
     pub timestamp: String,
+}
+
+impl AllQuotasSnapshot {
+    pub fn set_claude_accounts(&mut self, accounts: Vec<ClaudeAccount>) {
+        self.claude = accounts.first().map(|a| a.usage.clone()).unwrap_or_default();
+        self.claude_accounts = accounts;
+    }
 }
 
 pub fn format_local_datetime(timestamp: Option<&str>) -> String {

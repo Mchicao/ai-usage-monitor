@@ -2,7 +2,7 @@ use image::{Rgba, RgbaImage};
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::models::{AllQuotasSnapshot, AntigravityData, QuotaGroup};
+use crate::models::{AllQuotasSnapshot, AntigravityData, ClaudeAccount, QuotaGroup};
 
 /// Ventana que gobierna la barra y el tooltip de AGY para una familia: `(restante, cuenta regresiva)`.
 /// La cuota semanal tiene prioridad; la de 5h solo aplica si la familia no expone cuota semanal.
@@ -73,27 +73,23 @@ pub unsafe fn create_hicon_from_rgba(rgba: &[u8], width: i32, height: i32) -> Op
     }
 }
 
-// 4 barras (AGY, Codex, Z.AI, Claude Code): 2 + 4*5 + 3*3 = 31 px de ancho.
-const BAR_W: u32 = 5;
-const BAR_GAP: u32 = 8;
-const BAR_START_X: u32 = 2;
+const ICON_SIZE: u32 = 32;
 
-pub fn create_default_icon() -> Option<HICON> {
-    let size = 32u32;
-    let mut img = RgbaImage::new(size, size);
-    for y in 4..28 {
-        for i in 0..4 {
-            let x_start = BAR_START_X + i * BAR_GAP;
-            for x in x_start..(x_start + BAR_W) {
-                img.put_pixel(x, y, Rgba([48, 54, 61, 255]));
-            }
-        }
-    }
-    unsafe { create_hicon_from_rgba(&img.into_raw(), size as i32, size as i32) }
+/// (x inicial, ancho de barra, paso) para `count` barras centradas en el icono.
+/// 4 barras: 5 px cada 8. 5 barras (dos cuentas Claude): 4 px cada 6.
+fn bar_layout(count: u32) -> (u32, u32, u32) {
+    let step = (ICON_SIZE / count.max(1)).clamp(2, 8);
+    let gap = match step { 8 => 3, 4..=7 => 2, _ => 1 };
+    let used = (count * step).saturating_sub(gap);
+    (ICON_SIZE.saturating_sub(used).div_ceil(2), step - gap, step)
 }
 
-/// Restante que gobierna cada barra de la bandeja: AGY, Codex, Z.AI y Claude Code.
-fn tray_bars(snapshot: &AllQuotasSnapshot) -> [Option<f64>; 4] {
+pub fn create_default_icon() -> Option<HICON> {
+    unsafe { create_hicon_from_rgba(&render_bars(&[None; 4]).into_raw(), ICON_SIZE as i32, ICON_SIZE as i32) }
+}
+
+/// Restante que gobierna cada barra de la bandeja: AGY, Codex, Z.AI y una por cuenta Claude.
+fn tray_bars(snapshot: &AllQuotasSnapshot) -> Vec<Option<f64>> {
     // 1. Antigravity percent (lowest among groups; la semanal manda sobre la de 5h)
     let ag_pct = tray_antigravity(snapshot.antigravity.data.as_ref()).map(|(pct, _)| pct);
 
@@ -129,25 +125,25 @@ fn tray_bars(snapshot: &AllQuotasSnapshot) -> [Option<f64>; 4] {
         }
     }
 
-    // 4. Claude Code percent (lowest window)
-    let claude_pct = snapshot.claude.data.as_ref().and_then(|d| d.min_remaining());
-
-    [ag_pct, codex_pct, zai_pct, claude_pct]
+    // 4+. Claude percent (lowest window), una barra por cuenta
+    let mut bars = vec![ag_pct, codex_pct, zai_pct];
+    bars.extend(snapshot.claude_accounts.iter().map(claude_remaining));
+    if snapshot.claude_accounts.is_empty() {
+        bars.push(None);
+    }
+    bars
 }
 
-/// Dibuja las 4 barras sobre el icono 32x32. Una cuota conocida deja siempre 2 px de relleno,
+/// Dibuja las barras sobre el icono 32x32. Una cuota conocida deja siempre 2 px de relleno,
 /// para que una ventana agotada se vea roja y no desaparezca como una barra sin datos.
-fn render_bars(bars: [Option<f64>; 4]) -> RgbaImage {
-    let size = 32u32;
-    let mut img = RgbaImage::new(size, size);
-    let bar_w = BAR_W;
+fn render_bars(bars: &[Option<f64>]) -> RgbaImage {
+    let mut img = RgbaImage::new(ICON_SIZE, ICON_SIZE);
     let bar_h = 24u32;
-    let start_x = BAR_START_X;
-    let gap = BAR_GAP;
+    let (start_x, bar_w, step) = bar_layout(bars.len() as u32);
     let start_y = 4u32;
 
     for (i, pct_opt) in bars.iter().enumerate() {
-        let x_pos = start_x + (i as u32) * gap;
+        let x_pos = start_x + (i as u32) * step;
 
         // Draw background bar
         for y in start_y..(start_y + bar_h) {
@@ -179,8 +175,31 @@ fn render_bars(bars: [Option<f64>; 4]) -> RgbaImage {
     img
 }
 
+fn claude_remaining(account: &ClaudeAccount) -> Option<f64> {
+    account.usage.data.as_ref().and_then(|d| d.min_remaining())
+}
+
+/// "CC:60%" con una cuenta; con varias, cada una con su nombre: "CC Ana:60% Lab:90%".
+fn claude_tooltip(accounts: &[ClaudeAccount]) -> String {
+    let pct = |a: &ClaudeAccount| claude_remaining(a).map_or("N/A".to_string(), |p| format!("{:.0}%", p));
+    match accounts {
+        [] => "CC:N/A".into(),
+        [only] => format!("CC:{}", pct(only)),
+        many => {
+            let parts: Vec<String> = many
+                .iter()
+                .map(|a| {
+                    let name: String = a.label.split_whitespace().next().unwrap_or("?").chars().take(8).collect();
+                    format!("{}:{}", name, pct(a))
+                })
+                .collect();
+            format!("CC {}", parts.join(" "))
+        }
+    }
+}
+
 pub fn create_tray_hicon(snapshot: &AllQuotasSnapshot) -> Option<HICON> {
-    unsafe { create_hicon_from_rgba(&render_bars(tray_bars(snapshot)).into_raw(), 32, 32) }
+    unsafe { create_hicon_from_rgba(&render_bars(&tray_bars(snapshot)).into_raw(), 32, 32) }
 }
 
 pub fn create_tooltip(snapshot: &AllQuotasSnapshot) -> String {
@@ -229,13 +248,7 @@ pub fn create_tooltip(snapshot: &AllQuotasSnapshot) -> String {
     }
 
     // CC
-    let cc_t = snapshot
-        .claude
-        .data
-        .as_ref()
-        .and_then(|d| d.min_remaining())
-        .map(|p| format!("CC:{:.0}%", p))
-        .unwrap_or_else(|| "CC:N/A".to_string());
+    let cc_t = claude_tooltip(&snapshot.claude_accounts);
 
     let raw = format!("{} | {} | {} | {}\n(Click para detalles)", ag_t, cx_t, zi_t, cc_t);
     let mut out = String::new();
@@ -284,6 +297,7 @@ mod tests {
             codex: ServiceResult::default(),
             zai: ServiceResult::default(),
             claude: ServiceResult::default(),
+            claude_accounts: Vec::new(),
             timestamp: String::new(),
         }
     }
@@ -299,13 +313,13 @@ mod tests {
         assert_eq!(tray_antigravity(snap.antigravity.data.as_ref()), Some((0.0, Some("3d 16h"))));
         // La barra pasa de verde (5h al 69 %) a roja (semanal agotada).
         assert_eq!(tray_bars(&snap)[0], Some(0.0));
-        assert_eq!(render_bars(tray_bars(&snap)).get_pixel(4, 26), &Rgba([248, 81, 73, 255]));
+        assert_eq!(render_bars(&tray_bars(&snap)).get_pixel(4, 26), &Rgba([248, 81, 73, 255]));
         assert!(create_tooltip(&snap).starts_with("🛸AG:0%(3d 16h)"), "{}", create_tooltip(&snap));
     }
 
     #[test]
     fn exhausted_quota_keeps_a_visible_line_unlike_missing_data() {
-        let img = render_bars([Some(0.0), None, Some(100.0), Some(55.0)]);
+        let img = render_bars(&[Some(0.0), None, Some(100.0), Some(55.0)]);
         let track = Rgba([48, 54, 61, 255]);
         let green = Rgba([63, 185, 80, 255]);
 
@@ -317,6 +331,39 @@ mod tests {
         assert_eq!(img.get_pixel(20, 4), &green);
         assert_eq!(img.get_pixel(28, 14), &track);
         assert_eq!(img.get_pixel(28, 15), &green);
+    }
+
+    #[test]
+    fn each_claude_account_gets_its_own_bar_and_tooltip_entry() {
+        let account = |label: &str, used: f64| ClaudeAccount {
+            label: label.into(),
+            email: None,
+            auto_redeem: false,
+            key: String::new(),
+            usage: ServiceResult {
+                status: "ok".into(),
+                data: Some(crate::claude::parse_usage(
+                    &serde_json::json!({"five_hour": {"utilization": used, "resets_at": null}}), None)),
+                source: None,
+                error: None,
+            },
+        };
+        let mut snap = snapshot(vec![]);
+        snap.set_claude_accounts(vec![account("Ana", 40.0), account("Lab Uno", 100.0)]);
+
+        assert_eq!(tray_bars(&snap)[3..], [Some(60.0), Some(0.0)]);
+        assert!(create_tooltip(&snap).contains("CC Ana:60% Lab:0%"), "{}", create_tooltip(&snap));
+        assert_eq!(snap.claude.data.as_ref().and_then(|d| d.min_remaining()), Some(60.0));
+        // 5 barras de 4 px cada 6: la cuarta en x=20..24 (verde) y la quinta en x=26..30 (roja).
+        assert_eq!(bar_layout(5), (2, 4, 6));
+        assert_eq!(bar_layout(4), (2, 5, 8));
+        let img = render_bars(&tray_bars(&snap));
+        assert_eq!(img.get_pixel(23, 27), &Rgba([63, 185, 80, 255]));
+        assert_eq!(img.get_pixel(24, 27), &Rgba([0, 0, 0, 0]));
+        assert_eq!(img.get_pixel(29, 27), &Rgba([248, 81, 73, 255]));
+
+        snap.claude_accounts.truncate(1);
+        assert!(create_tooltip(&snap).contains("CC:60%"), "{}", create_tooltip(&snap));
     }
 
     #[test]

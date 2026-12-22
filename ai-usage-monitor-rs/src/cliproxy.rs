@@ -124,6 +124,7 @@ mod tests {
             ]}), ..ServiceResult::default() },
             zai: ServiceResult::default(),
             claude: ServiceResult::default(),
+            claude_accounts: Vec::new(),
             timestamp: "t".into(),
         }
     }

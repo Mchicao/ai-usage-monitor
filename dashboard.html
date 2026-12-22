@@ -520,8 +520,13 @@
             }
 
             // ─── 4. CLAUDE CODE ───
-            const cl = data.claude || {};
-            let clHTML = '';
+            const esc = s => String(s ?? '').replace(/[&<>"']/g, c => `&#${c.charCodeAt(0)};`);
+            const clAccents = ['#d97757', '#a371f7', '#39d3c5', '#db61ba'];
+            const clAccounts = data.claude_accounts?.length ? data.claude_accounts : [{ label: 'Code', usage: data.claude }];
+            const clHTML = clAccounts.map((account, i) => {
+            const cl = account.usage || {};
+            const accent = clAccents[i % clAccents.length];
+            const clEmail = account.email ? `<div class="info-label" style="color: ${accent};">${esc(account.email)}</div>` : '';
             const clWindows = cl.data?.windows || [];
             if (clWindows.length) {
                 const rows = clWindows.map(w => `
@@ -533,13 +538,14 @@
                             ${createProgressBar(w.remaining_percent ?? 0)}
                             <span class="reset-text">↳ Reset: ${w.resets_in || 'N/A'}</span>
                         </div>`).join('');
-                clHTML = `
-                    <div class="card">
+                return `
+                    <div class="card" style="border-left: 4px solid ${accent};">
                         <div class="card-header">
                             <span class="card-icon">🟠</span>
-                            <span class="card-title">Claude Code</span>
+                            <span class="card-title">Claude · ${esc(account.label)}</span>
                             <span class="card-status status-ok">✅ ${(cl.data.plan || '?').toUpperCase()}</span>
                         </div>
+                        ${clEmail}
                         <div class="info-label">Cuota restante del plan</div>
                         <div>${rows}</div>
                         <div class="note-box" style="margin-top: auto;">
@@ -547,17 +553,19 @@
                         </div>
                     </div>`;
             } else {
-                clHTML = `
-                    <div class="card" style="border-color: #bb8009;">
+                return `
+                    <div class="card" style="border-color: #bb8009; border-left: 4px solid ${accent};">
                         <div class="card-header">
                             <span class="card-icon">🟠</span>
-                            <span class="card-title">Claude Code</span>
+                            <span class="card-title">Claude · ${esc(account.label)}</span>
                             <span class="card-status status-warning">⚠️ Sin datos</span>
                         </div>
+                        ${clEmail}
                         <p style="font-size: 13px; color: #bb8009; margin-bottom: 12px;">${cl.error || 'Cuota no disponible'}</p>
                         <div class="note-box">Inicia sesión en Claude Code con tu suscripción (<code>claude</code> → <code>/login</code>).</div>
                     </div>`;
             }
+            }).join('');
 
             grid.innerHTML = clHTML + agHTML + cxHTML + zaiHTML;
         }

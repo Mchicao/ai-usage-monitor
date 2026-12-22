@@ -1,16 +1,19 @@
 //! Cuota y créditos de reset del plan Claude (Pro/Max) consumida por Claude Code.
 //!
-//! Lee el token OAuth que Claude Code guarda en `~/.claude/.credentials.json`
+//! Descubre cada cuenta con sesión en este equipo: `~/.claude`, los demás perfiles
+//! `~/.claude*` y `CLAUDE_CONFIG_DIR`. Lee el token OAuth de su `.credentials.json`
 //! y consulta `GET https://api.anthropic.com/api/oauth/usage?cedar_ember=1`
 //! (solo lectura, no consume cuota). Nunca refresca ni reescribe el token:
 //! hacerlo rotaría el refresh token y podría cerrar la sesión de Claude Code.
 //!
-//! Cuando `--auto-redeem-resets` está activo (por defecto), canjea un crédito
+//! Cuando `--auto-redeem-resets` está activo (por defecto), canjea en las cuentas de
+//! `AUTO_REDEEM_DIRS` (las demás son de solo lectura) un crédito
 //! `cedar_ember` elegible durante los últimos 10 minutos antes de su vencimiento
 //! mediante `POST /api/organizations/{organizationUuid}/reset_rate_limits`.
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -18,7 +21,7 @@ use chrono::{DateTime, Local, Utc};
 use serde_json::{json, Value};
 
 use crate::models::{
-    format_countdown, ClaudeData, ClaudeWindow, ResetCredit, ResetCredits, ServiceResult,
+    format_countdown, ClaudeAccount, ClaudeData, ClaudeWindow, ResetCredit, ResetCredits, ServiceResult,
 };
 
 const API_BASE: &str = "https://api.anthropic.com";
@@ -28,6 +31,8 @@ const FALLBACK_CLAUDE_CLI_VERSION: &str = "2.1.340";
 const MIN_POLL_INTERVAL: Duration = Duration::from_secs(300); // 5 min TTL like T3 Code
 const RATE_LIMIT_BACKOFF: Duration = Duration::from_secs(600); // 10 min backoff on HTTP 429
 const LEAD_SECONDS: i64 = 600;
+/// Perfiles del usuario autorizados a gastar sus créditos de reset. Una cuenta nueva no entra sola.
+const AUTO_REDEEM_DIRS: [&str; 2] = [".claude", ".claude_personal"];
 
 struct CacheState {
     data: ClaudeData,
@@ -36,20 +41,24 @@ struct CacheState {
     backoff_until: Option<Instant>,
 }
 
-/// Último resultado válido + ventana de caché/backoff para evitar HTTP 429.
-static LAST_GOOD: Mutex<Option<CacheState>> = Mutex::new(None);
-static BACKOFF_UNTIL: Mutex<Option<Instant>> = Mutex::new(None);
-static AUTO_STATUS: AtomicU8 = AtomicU8::new(0);
+/// Último resultado válido + ventana de caché/backoff para evitar HTTP 429, por `Profile::key`.
+static LAST_GOOD: Mutex<BTreeMap<String, CacheState>> = Mutex::new(BTreeMap::new());
+static BACKOFF_UNTIL: Mutex<BTreeMap<String, Instant>> = Mutex::new(BTreeMap::new());
+/// Resultado del último canje por `Profile::key`: `true` aplicado, `false` error.
+static AUTO_STATUS: Mutex<BTreeMap<String, bool>> = Mutex::new(BTreeMap::new());
 static CLAUDE_CLI_VERSION: OnceLock<String> = OnceLock::new();
 
-pub fn auto_reset_status() -> &'static str {
+pub fn auto_reset_status(account: &ClaudeAccount) -> &'static str {
+    if !account.auto_redeem {
+        return "Canje auto: no activo en esta cuenta";
+    }
     if !crate::auto_reset::ENABLED.load(Ordering::Relaxed) {
         return "Canje auto Claude desactivado";
     }
-    match AUTO_STATUS.load(Ordering::Relaxed) {
-        1 => "Canje auto Claude: último reset aplicado",
-        2 => "Canje auto Claude: error; revisa el registro",
-        _ => "Canje auto Claude: 10 min antes",
+    match AUTO_STATUS.lock().ok().and_then(|status| status.get(&account.key).copied()) {
+        Some(true) => "Canje auto Claude: último reset aplicado",
+        Some(false) => "Canje auto Claude: error; revisa el registro",
+        None => "Canje auto Claude: 10 min antes",
     }
 }
 
@@ -57,37 +66,123 @@ struct Credentials {
     access_token: String,
     expires_at_ms: Option<i64>,
     plan: Option<String>,
+    account_uuid: Option<String>,
+    organization_uuid: Option<String>,
 }
 
-fn claude_config_dir() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
-        if !dir.trim().is_empty() {
-            return Some(PathBuf::from(dir));
+impl Credentials {
+    fn expired(&self) -> bool {
+        self.expires_at_ms.is_some_and(|exp| exp <= Utc::now().timestamp_millis())
+    }
+}
+
+/// Sesión de Claude Code descubierta en un directorio de configuración.
+struct Profile {
+    dir: PathBuf,
+    /// Cuenta + organización: el mismo correo puede tener un plan personal y uno Team.
+    key: String,
+    label: String,
+    email: Option<String>,
+    auto_redeem: bool,
+}
+
+fn text(value: &Value, key: &str) -> Option<String> {
+    value
+        .get(key)
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// `oauthAccount` del perfil. Claude Code guarda el de `~/.claude` en `~/.claude.json`
+/// y el de los demás directorios dentro del propio directorio.
+fn read_oauth_account(dir: &Path) -> Option<Value> {
+    let inside = dir.join(".claude.json");
+    let path = if dir.file_name().is_some_and(|name| name == ".claude") {
+        dir.parent().map(|home| home.join(".claude.json")).filter(|p| p.exists()).unwrap_or(inside)
+    } else {
+        inside
+    };
+    let json: Value = serde_json::from_str(&std::fs::read_to_string(path).ok()?).ok()?;
+    json.get("oauthAccount").cloned()
+}
+
+fn read_profile(dir: PathBuf, creds: Option<&Credentials>, auto_redeem: bool) -> Profile {
+    let account_uuid = creds.and_then(|c| c.account_uuid.clone());
+    // Si .claude.json quedó de otra cuenta, no se usa: mostraría la cuota con el nombre equivocado.
+    let account = read_oauth_account(&dir)
+        .filter(|a| account_uuid.is_none() || text(a, "accountUuid") == account_uuid)
+        .unwrap_or(Value::Null);
+    let email = text(&account, "emailAddress");
+    let shared_plan = matches!(
+        account.get("organizationType").and_then(Value::as_str),
+        Some("claude_team" | "claude_enterprise")
+    );
+    let label = shared_plan
+        .then(|| text(&account, "organizationName"))
+        .flatten()
+        .or_else(|| text(&account, "displayName"))
+        .or_else(|| email.as_deref().and_then(|e| e.split('@').next()).map(str::to_owned))
+        .or_else(|| dir.file_name().map(|n| n.to_string_lossy().trim_start_matches('.').to_owned()))
+        .unwrap_or_else(|| "Claude".into());
+    let organization_uuid = creds
+        .and_then(|c| c.organization_uuid.clone())
+        .or_else(|| text(&account, "organizationUuid"));
+    let key = match (account_uuid.or_else(|| text(&account, "accountUuid")), organization_uuid) {
+        (Some(account), Some(org)) => format!("{account}/{org}"),
+        _ => dir.to_string_lossy().to_lowercase(),
+    };
+    Profile { dir, key, label, email, auto_redeem }
+}
+
+/// Perfiles con sesión, `~/.claude` primero. La misma cuenta en dos directorios se muestra
+/// una vez, leída con el token que siga vigente.
+fn discover_profiles_in(home: &Path, configured: Option<PathBuf>) -> Vec<Profile> {
+    let default_dir = home.join(".claude");
+    let mut others: Vec<PathBuf> = std::fs::read_dir(home)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(".claude"))
+        .map(|entry| entry.path())
+        .filter(|path| path.is_dir() && *path != default_dir)
+        .collect();
+    others.sort();
+
+    let mut found: Vec<(Profile, bool)> = Vec::new();
+    for dir in std::iter::once(default_dir.clone()).chain(others).chain(configured) {
+        let Ok(creds) = read_credentials(&dir) else { continue };
+        let auto_redeem = AUTO_REDEEM_DIRS.iter().any(|name| dir == home.join(name));
+        let profile = read_profile(dir, Some(&creds), auto_redeem);
+        match found.iter_mut().find(|(known, _)| known.key == profile.key) {
+            Some((known, expired)) => {
+                known.auto_redeem |= profile.auto_redeem;
+                if *expired && !creds.expired() {
+                    known.dir = profile.dir;
+                    *expired = false;
+                }
+            }
+            None => found.push((profile, creds.expired())),
         }
     }
-    std::env::var("USERPROFILE")
-        .ok()
-        .map(|home| PathBuf::from(home).join(".claude"))
-}
-
-fn credentials_path() -> Option<PathBuf> {
-    claude_config_dir().map(|dir| dir.join(".credentials.json"))
-}
-
-fn account_config_path() -> Option<PathBuf> {
-    if let Ok(dir) = std::env::var("CLAUDE_CONFIG_DIR") {
-        if !dir.trim().is_empty() {
-            return Some(PathBuf::from(dir).join(".claude.json"));
-        }
+    if found.is_empty() {
+        return vec![read_profile(default_dir, None, true)];
     }
-    std::env::var("USERPROFILE")
-        .ok()
-        .map(|home| PathBuf::from(home).join(".claude.json"))
+    found.into_iter().map(|(profile, _)| profile).collect()
 }
 
-fn read_credentials() -> Result<Credentials, String> {
-    let path = credentials_path().ok_or("No se pudo ubicar el perfil de usuario")?;
-    let raw = std::fs::read_to_string(&path)
+fn discover_profiles() -> Vec<Profile> {
+    let configured = std::env::var("CLAUDE_CONFIG_DIR")
+        .ok()
+        .filter(|dir| !dir.trim().is_empty())
+        .map(PathBuf::from);
+    let home = std::env::var("USERPROFILE").map(PathBuf::from).unwrap_or_default();
+    discover_profiles_in(&home, configured)
+}
+
+fn read_credentials(dir: &Path) -> Result<Credentials, String> {
+    let raw = std::fs::read_to_string(dir.join(".credentials.json"))
         .map_err(|_| "Claude Code sin sesión (no hay .credentials.json)".to_string())?;
     let json: Value =
         serde_json::from_str(&raw).map_err(|_| "Credenciales de Claude Code ilegibles".to_string())?;
@@ -107,21 +202,15 @@ fn read_credentials() -> Result<Credentials, String> {
             .get("subscriptionType")
             .and_then(Value::as_str)
             .map(str::to_owned),
+        account_uuid: text(oauth, "accountUuid"),
+        organization_uuid: text(oauth, "organizationUuid"),
     })
 }
 
-fn read_organization_uuid() -> Result<String, String> {
-    let path = account_config_path().ok_or("No se pudo ubicar .claude.json")?;
-    let raw = std::fs::read_to_string(&path)
-        .map_err(|_| "No se pudo leer ~/.claude.json para el canje de Claude".to_string())?;
-    let json: Value =
-        serde_json::from_str(&raw).map_err(|_| "~/.claude.json ilegible".to_string())?;
-    json.pointer("/oauthAccount/organizationUuid")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(str::to_owned)
-        .ok_or_else(|| "No se encontró organizationUuid en ~/.claude.json".to_string())
+fn read_organization_uuid(dir: &Path) -> Result<String, String> {
+    read_oauth_account(dir)
+        .and_then(|account| text(&account, "organizationUuid"))
+        .ok_or_else(|| "No se encontró organizationUuid en .claude.json".to_string())
 }
 
 fn detect_claude_cli_version() -> &'static str {
@@ -338,12 +427,9 @@ enum FetchError {
     Other(String),
 }
 
-async fn fetch_live(client: &reqwest::Client) -> Result<ClaudeData, FetchError> {
-    let creds = read_credentials().map_err(FetchError::Other)?;
-    if creds
-        .expires_at_ms
-        .is_some_and(|exp| exp <= Utc::now().timestamp_millis())
-    {
+async fn fetch_live(client: &reqwest::Client, dir: &Path) -> Result<ClaudeData, FetchError> {
+    let creds = read_credentials(dir).map_err(FetchError::Other)?;
+    if creds.expired() {
         return Err(FetchError::Other(
             "Token de Claude Code vencido: abre Claude Code para renovarlo".into(),
         ));
@@ -394,12 +480,28 @@ fn refresh_countdowns(mut data: ClaudeData) -> ClaudeData {
     data
 }
 
-pub async fn fetch_claude_quota(client: &reqwest::Client) -> ServiceResult<ClaudeData> {
+/// Cuota de todas las cuentas; sin ninguna sesión devuelve `~/.claude` con su error.
+pub async fn fetch_claude_accounts(client: &reqwest::Client) -> Vec<ClaudeAccount> {
+    let mut accounts = Vec::new();
+    for profile in discover_profiles() {
+        let usage = fetch_profile_quota(client, &profile).await;
+        accounts.push(ClaudeAccount {
+            label: profile.label,
+            email: profile.email,
+            auto_redeem: profile.auto_redeem,
+            key: profile.key,
+            usage,
+        });
+    }
+    accounts
+}
+
+async fn fetch_profile_quota(client: &reqwest::Client, profile: &Profile) -> ServiceResult<ClaudeData> {
     let now = Instant::now();
 
     // Serve fresh cache within the 5-minute TTL (matches T3 Code) or active 429 backoff.
     if let Ok(guard) = LAST_GOOD.lock() {
-        if let Some(ref state) = *guard {
+        if let Some(state) = guard.get(&profile.key) {
             let within_ttl = now.duration_since(state.fetched_at) < MIN_POLL_INTERVAL;
             let in_backoff = state.backoff_until.is_some_and(|until| now < until);
             if within_ttl || in_backoff {
@@ -413,7 +515,7 @@ pub async fn fetch_claude_quota(client: &reqwest::Client) -> ServiceResult<Claud
         }
     }
     if let Ok(guard) = BACKOFF_UNTIL.lock() {
-        if guard.is_some_and(|until| now < until) {
+        if guard.get(&profile.key).is_some_and(|until| now < *until) {
             return ServiceResult {
                 status: "error".into(),
                 data: None,
@@ -423,13 +525,13 @@ pub async fn fetch_claude_quota(client: &reqwest::Client) -> ServiceResult<Claud
         }
     }
 
-    match fetch_live(client).await {
+    match fetch_live(client, &profile.dir).await {
         Ok(data) => {
             if let Ok(mut b) = BACKOFF_UNTIL.lock() {
-                *b = None;
+                b.remove(&profile.key);
             }
             if let Ok(mut last) = LAST_GOOD.lock() {
-                *last = Some(CacheState {
+                last.insert(profile.key.clone(), CacheState {
                     data: data.clone(),
                     fetched_at_label: Local::now().format("%H:%M").to_string(),
                     fetched_at: Instant::now(),
@@ -449,13 +551,13 @@ pub async fn fetch_claude_quota(client: &reqwest::Client) -> ServiceResult<Claud
                 FetchError::Other(msg) => (false, msg),
             };
             let until = is_429.then(|| Instant::now() + RATE_LIMIT_BACKOFF);
-            if is_429 {
+            if let Some(until) = until {
                 if let Ok(mut b) = BACKOFF_UNTIL.lock() {
-                    *b = until;
+                    b.insert(profile.key.clone(), until);
                 }
             }
             let cached = LAST_GOOD.lock().ok().and_then(|mut guard| {
-                if let Some(ref mut state) = *guard {
+                if let Some(state) = guard.get_mut(&profile.key) {
                     if is_429 {
                         state.backoff_until = until;
                     }
@@ -486,13 +588,13 @@ pub async fn fetch_claude_quota(client: &reqwest::Client) -> ServiceResult<Claud
     }
 }
 
-async fn redeem_checked(client: &reqwest::Client, previous: &ClaudeData) -> Result<bool, String> {
+async fn redeem_checked(client: &reqwest::Client, profile: &Profile, previous: &ClaudeData) -> Result<bool, String> {
     if due_credit(previous, Utc::now().timestamp()).is_none() {
         return Ok(false);
     }
 
     // Re-read fresh quota & grants before consuming any credit.
-    let fresh = fetch_live(client).await.map_err(|e| match e {
+    let fresh = fetch_live(client, &profile.dir).await.map_err(|e| match e {
         FetchError::RateLimited => "Claude limitó la revalidación antes del canje (HTTP 429).".into(),
         FetchError::Other(m) => m,
     })?;
@@ -507,8 +609,11 @@ async fn redeem_checked(client: &reqwest::Client, previous: &ClaudeData) -> Resu
         .expires_at
         .as_deref()
         .ok_or("Crédito Claude sin vencimiento.")?;
-    let creds = read_credentials()?;
-    let org_uuid = read_organization_uuid()?;
+    let creds = read_credentials(&profile.dir)?;
+    let org_uuid = match creds.organization_uuid.clone() {
+        Some(uuid) => uuid,
+        None => read_organization_uuid(&profile.dir)?,
+    };
     let request_id = build_request_id(grant_id, expires_at);
     let url = format!("{}/api/organizations/{}/reset_rate_limits", API_BASE, org_uuid);
 
@@ -547,7 +652,7 @@ async fn redeem_checked(client: &reqwest::Client, previous: &ClaudeData) -> Resu
         Some("reset" | "already_used") => {
             // Invalidate cache so caller fetches fresh post-reset numbers immediately.
             if let Ok(mut last) = LAST_GOOD.lock() {
-                *last = None;
+                last.remove(&profile.key);
             }
             Ok(true)
         }
@@ -559,32 +664,98 @@ async fn redeem_checked(client: &reqwest::Client, previous: &ClaudeData) -> Resu
     }
 }
 
-pub async fn redeem_due(
-    client: &reqwest::Client,
-    result: &ServiceResult<ClaudeData>,
-) -> Result<bool, String> {
+/// Canjea los créditos por vencer de cada cuenta autorizada, con su propia sesión.
+/// Devuelve si alguno se aplicó y los errores; el fallo de una cuenta no detiene a las demás.
+pub async fn redeem_due(client: &reqwest::Client, accounts: &[ClaudeAccount]) -> (bool, Vec<String>) {
+    let mut changed = false;
+    let mut errors = Vec::new();
     if !crate::auto_reset::ENABLED.load(Ordering::Relaxed) {
-        return Ok(false);
+        return (changed, errors);
     }
-    if result.status != "ok" {
-        return Ok(false);
+    let now = Utc::now().timestamp();
+    let due: Vec<(&ClaudeAccount, &ClaudeData)> = accounts
+        .iter()
+        .filter(|a| a.auto_redeem && a.usage.status == "ok")
+        .filter_map(|a| Some((a, a.usage.data.as_ref()?)))
+        .filter(|(_, data)| due_credit(data, now).is_some())
+        .collect();
+    if due.is_empty() {
+        return (changed, errors);
     }
-    let Some(data) = result.data.as_ref() else {
-        return Ok(false);
-    };
-    let outcome = redeem_checked(client, data).await;
-    match &outcome {
-        Ok(true) => AUTO_STATUS.store(1, Ordering::Relaxed),
-        Err(_) => AUTO_STATUS.store(2, Ordering::Relaxed),
-        _ => {}
+    let profiles = discover_profiles();
+    for (account, data) in due {
+        // La clave asegura que el crédito se gaste en la misma cuenta que lo mostró.
+        let Some(profile) = profiles.iter().find(|p| p.auto_redeem && p.key == account.key) else {
+            continue;
+        };
+        let applied = match redeem_checked(client, profile, data).await {
+            Ok(false) => continue,
+            Ok(true) => true,
+            Err(error) => {
+                errors.push(format!("{}: {}", account.label, error));
+                false
+            }
+        };
+        changed |= applied;
+        if let Ok(mut status) = AUTO_STATUS.lock() {
+            status.insert(account.key.clone(), applied);
+        }
     }
-    outcome
+    (changed, errors)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    fn write_profile(home: &Path, dir: &str, account: Value, credentials: Value) {
+        let path = home.join(dir);
+        std::fs::create_dir_all(&path).unwrap();
+        std::fs::write(path.join(".credentials.json"), json!({ "claudeAiOauth": credentials }).to_string()).unwrap();
+        let config = if dir == ".claude" { home.join(".claude.json") } else { path.join(".claude.json") };
+        std::fs::write(config, json!({ "oauthAccount": account }).to_string()).unwrap();
+    }
+
+    #[test]
+    fn discovers_each_account_once_with_its_own_identity() {
+        let home = std::env::temp_dir().join(format!("aum_claude_profiles_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let far = Utc::now().timestamp_millis() + 3_600_000;
+        let creds = |account: &str, org: &str, exp: i64| {
+            json!({"accessToken": "t", "expiresAt": exp, "accountUuid": account, "organizationUuid": org})
+        };
+        let ana = json!({"accountUuid": "a", "emailAddress": "ana@x.cl", "displayName": "Ana",
+            "organizationName": "Org de Ana", "organizationType": "claude_pro"});
+        let lab = json!({"accountUuid": "b", "emailAddress": "bea@lab.cl", "displayName": "Bea",
+            "organizationName": "Lab", "organizationType": "claude_team"});
+        write_profile(&home, ".claude", ana.clone(), creds("a", "o1", 1)); // token vencido
+        write_profile(&home, ".claude_copia", ana.clone(), creds("a", "o1", far)); // misma cuenta, vigente
+        write_profile(&home, ".claude_personal", lab, creds("b", "o2", far));
+        write_profile(&home, ".claude_viejo", ana, creds("c", "o3", far)); // .claude.json de otra cuenta
+        std::fs::create_dir_all(home.join(".claude_sin_sesion")).unwrap();
+
+        // CLAUDE_CONFIG_DIR suma un perfil; no reemplaza a ~/.claude ni duplica uno ya listado.
+        let found = discover_profiles_in(&home, Some(home.join(".claude_personal")));
+        let _ = std::fs::remove_dir_all(&home);
+
+        let seen: Vec<_> = found.iter().map(|p| (p.label.as_str(), p.email.as_deref(), p.auto_redeem)).collect();
+        assert_eq!(seen, vec![
+            ("Ana", Some("ana@x.cl"), true),
+            ("Lab", Some("bea@lab.cl"), true),
+            ("claude_viejo", None, false),
+        ]);
+        assert!(found[0].dir.ends_with(".claude_copia")); // se lee con el token que sigue vigente
+    }
+
+    #[test]
+    fn without_sessions_keeps_the_default_profile() {
+        let home = std::env::temp_dir().join(format!("aum_claude_vacio_{}", std::process::id()));
+        let found = discover_profiles_in(&home, None);
+        assert_eq!(found.len(), 1);
+        assert!(found[0].dir.ends_with(".claude"));
+        assert!(read_credentials(&found[0].dir).is_err());
+    }
 
     #[test]
     fn parses_windows_and_skips_null_ones() {

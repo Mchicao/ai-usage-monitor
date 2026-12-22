@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::models::{AllQuotasSnapshot, QuotaGroup};
+use crate::models::{AllQuotasSnapshot, ClaudeAccount, QuotaGroup};
 
 fn reset_lines(credits: &crate::models::ResetCredits) -> Vec<String> {
     let mut lines = credits.display_lines();
@@ -29,20 +29,26 @@ fn zai_height(result: &crate::models::ServiceResult<crate::models::ZaiData>) -> 
     (44 + zai_lines(result).len() as i32 * 18).max(100)
 }
 
-fn claude_reset_lines(result: &crate::models::ServiceResult<crate::models::ClaudeData>) -> Vec<String> {
-    let Some(credits) = result.data.as_ref().and_then(|d| d.reset_credits.as_ref()) else {
+fn claude_reset_lines(account: &ClaudeAccount) -> Vec<String> {
+    let Some(credits) = account.usage.data.as_ref().and_then(|d| d.reset_credits.as_ref()) else {
         return Vec::new();
     };
     let mut lines = credits.display_lines();
-    lines.push(crate::claude::auto_reset_status().to_owned());
+    lines.push(crate::claude::auto_reset_status(account).to_owned());
     lines
 }
 
-fn claude_height(result: &crate::models::ServiceResult<crate::models::ClaudeData>) -> i32 {
+/// Alto de la línea con el correo, bajo el título.
+fn claude_email_height(account: &ClaudeAccount) -> i32 {
+    if account.email.is_some() { 18 } else { 0 }
+}
+
+fn claude_height(account: &ClaudeAccount) -> i32 {
+    let result = &account.usage;
     let windows = result.data.as_ref().map(|d| d.windows.len() as i32).unwrap_or(0);
     let error_line = if result.data.is_some() && result.error.is_some() { 18 } else { 0 };
-    let credits_extra = claude_reset_lines(result).len() as i32 * 18;
-    44 + windows * 30 + 20 + error_line + credits_extra
+    let credits_extra = claude_reset_lines(account).len() as i32 * 18;
+    44 + claude_email_height(account) + windows * 30 + 20 + error_line + credits_extra
 }
 
 /// Ventanas disponibles de una familia AGY, de menor a mayor duración: (etiqueta, restante, reset).
@@ -75,6 +81,14 @@ const COLOR_GREEN: u32 = 0x43A02E;    // #2ea043 -> BGR: 0x43A02E
 const COLOR_YELLOW: u32 = 0x2299D2;   // #d29922 -> BGR: 0x2299D2
 const COLOR_RED: u32 = 0x4951F8;      // #f85149 -> BGR: 0x4951F8
 const COLOR_ACCENT: u32 = 0xFFA658;   // #58a6ff -> BGR: 0xFFA658
+
+/// Color propio de cada cuenta Claude (franja y correo), en el orden del snapshot.
+const CLAUDE_ACCENTS: [u32; 4] = [
+    0x5777D9, // #d97757 naranja
+    0xF771A3, // #a371f7 violeta
+    0xC5D339, // #39d3c5 turquesa
+    0xBA61DB, // #db61ba rosa
+];
 
 fn pct_color(pct: Option<f64>) -> u32 {
     match pct {
@@ -244,8 +258,10 @@ fn calculate_content_height() -> i32 {
     // ZAI card
     h += zai_height(&snap.zai) + 8;
 
-    // Claude Code card
-    h += claude_height(&snap.claude) + 8;
+    // Claude cards, una por cuenta
+    for account in &snap.claude_accounts {
+        h += claude_height(account) + 8;
+    }
 
     h += 16;
     h.max(320)
@@ -492,24 +508,37 @@ unsafe fn render_popup_ui(hdc: HDC, total_w: i32, total_h: i32) {
         let card_w = total_w - 28;
         let mut cur_y = 52;
 
-        // 1b. Claude Code Card
-        {
-            let cl = &snap.claude;
-            let card_h = claude_height(cl);
+        // 1b. Claude Cards, una por cuenta
+        for (index, account) in snap.claude_accounts.iter().enumerate() {
+            let cl = &account.usage;
+            let accent = CLAUDE_ACCENTS[index % CLAUDE_ACCENTS.len()];
+            let card_h = claude_height(account);
             draw_rounded_card(hdc, card_x, cur_y, card_w, card_h, COLOR_CARD);
+            draw_rounded_card(hdc, card_x, cur_y + 10, 5, card_h - 20, accent);
 
             let plan = cl.data.as_ref().and_then(|d| d.plan.as_deref()).unwrap_or("").to_uppercase();
-            let title = if plan.is_empty() { "🟠 Claude Code".to_string() } else { format!("🟠 Claude Code · {}", plan) };
+            let mut title = format!("🟠 Claude · {}", account.label);
+            if !plan.is_empty() { title.push_str(&format!(" · {}", plan)); }
             let _ = SelectObject(hdc, font_card_title);
             let _ = SetTextColor(hdc, COLORREF(COLOR_TEXT));
             draw_text_helper(
                 hdc,
                 &title,
                 RECT { left: card_x + 12, top: cur_y + 8, right: card_x + card_w - 12, bottom: cur_y + 26 },
-                DT_LEFT | DT_VCENTER | DT_SINGLELINE,
+                DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS,
             );
+            if let Some(ref email) = account.email {
+                let _ = SelectObject(hdc, font_sub);
+                let _ = SetTextColor(hdc, COLORREF(accent));
+                draw_text_helper(
+                    hdc,
+                    email,
+                    RECT { left: card_x + 12, top: cur_y + 27, right: card_x + card_w - 12, bottom: cur_y + 43 },
+                    DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS | DT_NOPREFIX,
+                );
+            }
 
-            let mut win_y = cur_y + 30;
+            let mut win_y = cur_y + 30 + claude_email_height(account);
             let windows = cl.data.as_ref().map(|d| d.windows.as_slice()).unwrap_or(&[]);
             for w in windows {
                 let _ = SelectObject(hdc, font_win_label);
@@ -568,7 +597,7 @@ unsafe fn render_popup_ui(hdc: HDC, total_w: i32, total_h: i32) {
                 }
             }
             let _ = SetTextColor(hdc, COLORREF(COLOR_MUTED));
-            for line in claude_reset_lines(cl) {
+            for line in claude_reset_lines(account) {
                 draw_text_helper(
                     hdc,
                     &line,
@@ -857,11 +886,12 @@ mod tests {
             codex: crate::models::ServiceResult::default(),
             zai: crate::models::ServiceResult::default(),
             claude: crate::models::ServiceResult::default(),
+            claude_accounts: vec![claude_account("Ana", None)],
             timestamp: String::new(),
         };
         let img = render_popup_pixels(&snapshot);
 
-        // Claude Code (64 px) arranca en y=52 y "Claude y GPT" (124 px) en y=124: Gemini arranca en y=256,
+        // Claude sin datos ni correo (64 px) arranca en y=52 y "Claude y GPT" (124 px) en y=124: Gemini arranca en y=256,
         // con la fila 5h en y=286 y la 7d en y=316. Argon (94 px) arranca en y=388, fila en y=418.
         assert_eq!(*img.get_pixel(60, 297), colorref_to_rgba(COLOR_GREEN)); // 5h al 69 %: relleno verde
         assert_eq!(*img.get_pixel(60, 327), colorref_to_rgba(COLOR_BAR_BG)); // 7d al 0 %: sin relleno
@@ -869,6 +899,16 @@ mod tests {
         // El porcentaje de cada ventana se imprime con su propio color.
         assert!(count_exact(&img, 271, 284, 324, 308, COLOR_GREEN) > 0);
         assert!(count_exact(&img, 271, 314, 324, 338, COLOR_RED) > 0);
+    }
+
+    fn claude_account(label: &str, email: Option<&str>) -> ClaudeAccount {
+        ClaudeAccount {
+            label: label.into(),
+            email: email.map(str::to_owned),
+            auto_redeem: false,
+            key: String::new(),
+            usage: crate::models::ServiceResult::default(),
+        }
     }
 
     /// Vista previa manual del popup a partir de un snapshot guardado:

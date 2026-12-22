@@ -7,6 +7,7 @@ Monitoreo en tiempo real del uso restante de tus planes de IA.
 | Proveedor | Método | ¿Cuota restante? | Estado |
 |---|---|---|---|
 | **Google Antigravity IDE** | CLI oficial `agy --print "/usage"` | ✅ cuotas semanal/5h por familia | Requiere login OAuth de `agy` |
+| **Claude (varias cuentas)** | API de uso con OAuth local de Claude Code | ✅ ventanas 5h/7d por cuenta | ✅ Descubrimiento automático |
 | **OpenAI Codex ×2** | API de uso con OAuth local de Codex y Hermes | ✅ `used_percent` ventanas 5h/7d por cuenta | ✅ Descubrimiento automático |
 | **Z.AI Coding Plan** | Probe HTTP + detección de 429 | ⚠️ Solo disponible/no disponible + límites teóricos | ✅ Funciona sin configuración |
 
@@ -24,6 +25,13 @@ agy --print "/usage"
 - **Auth**: OAuth 2.0 de Google gestionado por `agy`
 - **Datos**: Gemini y Claude/GPT conservan sus ventanas semanal y de 5 horas. Gemini 4 Argon se muestra como grupo separado; si la CLI solo expone su cuota semanal, no se inventa una ventana de 5 horas.
 - **Fallback**: `antigravity-usage quota --refresh`; si falla, el último snapshot se marca como desactualizado y no se presenta como cuota actual
+
+### Claude
+- **Cuentas**: `~/.claude`, cualquier otro perfil `~/.claude*` con sesión y `CLAUDE_CONFIG_DIR`. Se deduplica por cuenta + organización
+- **Presentación**: una tarjeta (nombre, plan, correo y color propio) y una barra de bandeja por cuenta
+- **API local**: `claude_accounts` trae todas las cuentas; `claude` conserva la primera (`~/.claude`)
+- **Token**: nunca se refresca desde aquí; si vence, abre Claude Code con ese perfil para renovarlo
+- **Canje automático de resets**: solo en los perfiles de `AUTO_REDEEM_DIRS` (`claude.rs`): `~/.claude` y `~/.claude_personal`; los demás son de solo lectura. Requiere el widget abierto y el token de esa cuenta vigente a la hora del canje
 
 ### OpenAI Codex
 - **Fuentes OAuth**: `~/.codex/auth.json`, `%LOCALAPPDATA%/hermes/auth.json` y la interfaz `opencode auth export openai` de OpenCode 2; el antiguo `~/.local/share/opencode/auth.json` queda como respaldo para instalaciones anteriores. Las credenciales se capturan en memoria y no se imprimen ni exportan a archivos.
