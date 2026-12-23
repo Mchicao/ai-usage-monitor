@@ -472,9 +472,20 @@ async fn fetch_live(client: &reqwest::Client, dir: &Path) -> Result<ClaudeData, 
     Ok(data)
 }
 
-/// Recalcula las cuentas regresivas de un resultado guardado.
-fn refresh_countdowns(mut data: ClaudeData) -> ClaudeData {
+/// Pone al día un resultado guardado. Una ventana cuyo reinicio ya pasó queda como la
+/// informa la API en ese caso: cuota completa y sin fecha, hasta el próximo mensaje.
+fn refresh_cached(mut data: ClaudeData, now_ts: i64) -> ClaudeData {
     for window in &mut data.windows {
+        let reset_passed = window
+            .resets_at
+            .as_deref()
+            .and_then(|at| DateTime::parse_from_rfc3339(at).ok())
+            .is_some_and(|at| at.timestamp() <= now_ts);
+        if reset_passed {
+            window.used_percent = Some(0.0);
+            window.remaining_percent = Some(100.0);
+            window.resets_at = None;
+        }
         window.resets_in = Some(format_countdown(window.resets_at.as_deref()));
     }
     data
@@ -507,7 +518,7 @@ async fn fetch_profile_quota(client: &reqwest::Client, profile: &Profile) -> Ser
             if within_ttl || in_backoff {
                 return ServiceResult {
                     status: "ok".into(),
-                    data: Some(refresh_countdowns(state.data.clone())),
+                    data: Some(refresh_cached(state.data.clone(), Utc::now().timestamp())),
                     source: Some(SOURCE.into()),
                     error: None,
                 };
@@ -569,7 +580,7 @@ async fn fetch_profile_quota(client: &reqwest::Client, profile: &Profile) -> Ser
             match cached {
                 Some((data, at)) => ServiceResult {
                     status: "ok".into(),
-                    data: Some(refresh_countdowns(data)),
+                    data: Some(refresh_cached(data, Utc::now().timestamp())),
                     source: Some(format!("{} (caché {})", SOURCE, at)),
                     error: if is_429 {
                         None
@@ -784,6 +795,27 @@ mod tests {
         let data = parse_usage(&body, None);
         assert_eq!(data.windows[0].remaining_percent, Some(0.0));
         assert_eq!(data.windows[0].resets_in.as_deref(), Some("N/A"));
+    }
+
+    #[test]
+    fn cached_window_is_full_once_its_reset_time_passes() {
+        let body = json!({
+            "five_hour": {"utilization": 100.0, "resets_at": "2099-11-03T05:00:00+00:00"},
+            "seven_day": {"utilization": 88.0, "resets_at": "2099-11-09T04:00:00+00:00"}
+        });
+        let reset = DateTime::parse_from_rfc3339("2099-11-03T05:00:00+00:00").unwrap().timestamp();
+
+        let before = refresh_cached(parse_usage(&body, None), reset - 1);
+        assert_eq!(before.windows[0].remaining_percent, Some(0.0));
+        assert!(before.windows[0].resets_at.is_some());
+
+        let after = refresh_cached(parse_usage(&body, None), reset);
+        assert_eq!(after.windows[0].used_percent, Some(0.0));
+        assert_eq!(after.windows[0].remaining_percent, Some(100.0));
+        assert_eq!(after.windows[0].resets_at, None);
+        assert_eq!(after.windows[0].resets_in.as_deref(), Some("N/A"));
+        assert_eq!(after.windows[1].remaining_percent, Some(12.0)); // la semanal sigue en curso
+        assert!(after.windows[1].resets_at.is_some());
     }
 
     #[test]

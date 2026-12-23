@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::models::{AllQuotasSnapshot, ClaudeAccount, QuotaGroup};
+use crate::models::{AllQuotasSnapshot, ClaudeAccount, ClaudeWindow, QuotaGroup};
 
 fn reset_lines(credits: &crate::models::ResetCredits) -> Vec<String> {
     let mut lines = credits.display_lines();
@@ -36,6 +36,17 @@ fn claude_reset_lines(account: &ClaudeAccount) -> Vec<String> {
     let mut lines = credits.display_lines();
     lines.push(crate::claude::auto_reset_status(account).to_owned());
     lines
+}
+
+/// Cuenta regresiva de las ventanas en curso. Sin fecha de reinicio no hay nada que contar:
+/// la ventana de 5h de Claude empieza con el primer mensaje.
+fn claude_countdowns(windows: &[ClaudeWindow]) -> String {
+    windows
+        .iter()
+        .filter(|w| (w.label == "5h" || w.label == "7d") && w.resets_at.is_some())
+        .map(|w| format!("Reset {}: {}", w.label, w.resets_in.as_deref().unwrap_or("N/A")))
+        .collect::<Vec<_>>()
+        .join(" · ")
 }
 
 /// Alto de la línea con el correo, bajo el título.
@@ -568,13 +579,7 @@ unsafe fn render_popup_ui(hdc: HDC, total_w: i32, total_h: i32) {
             let (sub_text, sub_color) = if windows.is_empty() {
                 (cl.error.clone().unwrap_or_else(|| "Cuota Claude no disponible".into()), COLOR_YELLOW)
             } else {
-                let resets = windows
-                    .iter()
-                    .filter(|w| w.label == "5h" || w.label == "7d")
-                    .map(|w| format!("Reset {}: {}", w.label, w.resets_in.as_deref().unwrap_or("N/A")))
-                    .collect::<Vec<_>>()
-                    .join(" · ");
-                (resets, COLOR_MUTED)
+                (claude_countdowns(windows), COLOR_MUTED)
             };
             let _ = SetTextColor(hdc, COLORREF(sub_color));
             draw_text_helper(
@@ -899,6 +904,21 @@ mod tests {
         // El porcentaje de cada ventana se imprime con su propio color.
         assert!(count_exact(&img, 271, 284, 324, 308, COLOR_GREEN) > 0);
         assert!(count_exact(&img, 271, 314, 324, 338, COLOR_RED) > 0);
+    }
+
+    #[test]
+    fn claude_countdowns_skip_windows_that_are_not_running() {
+        let window = |label: &str, resets_at: Option<&str>, resets_in: &str| ClaudeWindow {
+            label: label.into(),
+            used_percent: None,
+            remaining_percent: None,
+            resets_at: resets_at.map(str::to_owned),
+            resets_in: Some(resets_in.into()),
+        };
+        let week = window("7d", Some("2099-11-09T04:00:00+00:00"), "4d 10h");
+        let running = window("5h", Some("2099-11-03T05:00:00+00:00"), "2h 5m");
+        assert_eq!(claude_countdowns(&[running, week.clone()]), "Reset 5h: 2h 5m · Reset 7d: 4d 10h");
+        assert_eq!(claude_countdowns(&[window("5h", None, "N/A"), week]), "Reset 7d: 4d 10h");
     }
 
     fn claude_account(label: &str, email: Option<&str>) -> ClaudeAccount {
